@@ -1,0 +1,33 @@
+{
+  "name": "agy-cache-tax",
+  "version": "1.0.0",
+  "description": "Prompt cache guard, live single-line TTL & 5h/weekly quota status bar, and opt-in keepwarm daemon for Google Antigravity (AGY).",
+  "type": "module",
+  "license": "MIT",
+  "author": "Md. Farhan Labib <farhan.labib4@gmail.com>",
+  "homepage": "https://github.com/farhanlabib/agy-cache-tax#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/farhanlabib/agy-cache-tax.git"
+  },
+  "bugs": {
+    "url": "https://github.com/farhanlabib/agy-cache-tax/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "cache-tax": "./scripts/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x scripts/cli.js scripts/hook.js scripts/statusline.js scripts/daemon.js skills/*/scripts/run.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run test:compiled",
+    "test:compiled": "npm run build && tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js",
+    "validate": "agy plugin validate --strict ."
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

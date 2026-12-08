@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 176" width="720" height="176" role="img" aria-label="Cache Tax for Antigravity (AGY)">
+  <defs>
+    <linearGradient id="d-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="100%" stop-color="#172033"/>
+    </linearGradient>
+    <linearGradient id="d-ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <linearGradient id="d-top" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="d-left" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="d-right" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Icon emblem -->
+  <g transform="translate(16, 16) scale(0.5625)">
+    <rect x="24" y="24" width="208" height="208" rx="48" fill="url(#d-bg)" stroke="#334155" stroke-width="4"/>
+    <ellipse cx="128" cy="132" rx="84" ry="30" transform="rotate(-18 128 132)" fill="none" stroke="url(#d-ring)" stroke-width="5" stroke-opacity="0.8"/>
+    <polygon points="128,58 186,91 128,124 70,91" fill="url(#d-top)"/>
+    <polygon points="70,91 128,124 128,190 70,157" fill="url(#d-left)"/>
+    <polygon points="186,91 128,124 128,190 186,157" fill="url(#d-right)"/>
+    <path d="M128,58 L186,91 L186,157 L128,190 L70,157 L70,91 Z" fill="none" stroke="#F8FAFC" stroke-width="3.5" stroke-linejoin="round" stroke-opacity="0.88"/>
+    <path d="M70,91 L128,124 L186,91 M128,124 L128,190" fill="none" stroke="#F8FAFC" stroke-width="3" stroke-opacity="0.72"/>
+    <polygon points="131,73 116,92 127,92 124,108 140,89 129,89" fill="#0B1220" fill-opacity="0.85"/>
+    <circle cx="204" cy="107" r="6.5" fill="#F8FAFC"/>
+  </g>
+
+  <!-- Wordmark -->
+  <text x="184" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1" fill="#F8FAFC">Cache Tax</text>
+  <rect x="440" y="50" width="128" height="32" rx="16" fill="#0F172A" stroke="url(#d-ring)" stroke-width="1.8"/>
+  <text x="504" y="71" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, monospace" font-size="13.5" font-weight="700" letter-spacing="1.2" fill="#34D399">FOR AGY</text>
+
+  <text x="186" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="18" font-weight="500" fill="#94A3B8">Prompt Cache Guard  ·  Live 5h &amp; Weekly Quota Bar  ·  Opt-in Keepwarm</text>
+</svg>

@@ -1,0 +1,179 @@
+import fs from 'node:fs';
+import { DEFAULT_TTL_MS } from './duration.js';
+import { getPricesPath } from './paths.js';
+function isFiniteNonNeg(v) {
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+}
+function inferQuotaGroup(familyKey) {
+    return familyKey.startsWith('gemini') || familyKey.includes('orchestrator') ? 'gemini' : '3p';
+}
+function normalizeEntry(key, raw, defaultTtlMs) {
+    if (Array.isArray(raw)) {
+        // [read, write, output] or [read, write, input, output]
+        if (raw.length === 3 && raw.every(isFiniteNonNeg)) {
+            const [read, write, output] = raw;
+            return {
+                quotaGroup: inferQuotaGroup(key),
+                ttlMs: defaultTtlMs,
+                tiers: [{ maxContext: null, read, write, input: write / 2, output }],
+            };
+        }
+        if (raw.length === 4 && raw.every(isFiniteNonNeg)) {
+            const [read, write, input, output] = raw;
+            return {
+                quotaGroup: inferQuotaGroup(key),
+                ttlMs: defaultTtlMs,
+                tiers: [{ maxContext: null, read, write, input, output }],
+            };
+        }
+        return null;
+    }
+    if (!raw || typeof raw !== 'object')
+        return null;
+    const quotaGroup = raw.quotaGroup === 'gemini' || raw.quotaGroup === '3p' ? raw.quotaGroup : inferQuotaGroup(key);
+    const ttlMs = typeof raw.ttlSec === 'number' && Number.isFinite(raw.ttlSec) && raw.ttlSec > 0
+        ? raw.ttlSec * 1000
+        : defaultTtlMs;
+    const rawTiers = Array.isArray(raw.tiers)
+        ? raw.tiers
+        : isFiniteNonNeg(raw.read) && isFiniteNonNeg(raw.write)
+            ? [{ maxContext: null, read: raw.read, write: raw.write, input: raw.input, output: raw.output }]
+            : [];
+    const tiers = [];
+    for (const t of rawTiers) {
+        if (!t || !isFiniteNonNeg(t.read) || !isFiniteNonNeg(t.write))
+            return null;
+        const maxContext = t.maxContext == null ? null : t.maxContext;
+        if (maxContext != null && (!Number.isSafeInteger(maxContext) || maxContext <= 0))
+            return null;
+        const input = isFiniteNonNeg(t.input) ? t.input : t.write;
+        const output = isFiniteNonNeg(t.output) ? t.output : t.write * 2.5;
+        tiers.push({ maxContext, read: t.read, write: t.write, input, output });
+    }
+    if (!tiers.length)
+        return null;
+    tiers.sort((a, b) => (a.maxContext ?? Infinity) - (b.maxContext ?? Infinity));
+    return { quotaGroup, ttlMs, tiers };
+}
+/**
+ * Normalize an AGY model ID or display name into a pricing family key.
+ * Strips provider wrappers, effort suffixes (`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `(High)`),
+ * snapshot dates (`-20260101`), and `claude-` prefix. Never downgrades an unknown newer version.
+ */
+export function normalizeModelFamily(model) {
+    if (!model)
+        return '';
+    let m = model.trim().toLowerCase();
+    if (!m)
+        return '';
+    // Remove bracketed context/effort tags like [1m] or (High)
+    m = m.replace(/\[1m\]$/i, '').trim();
+    m = m.replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '').trim();
+    // Handle "Orchestrator (Neon)" / "Orchestrator (Carbon)" display names
+    if (/^orchestrator(?:\s*\([^)]+\))?$/.test(m)) {
+        return 'gemini-pro-orchestrator';
+    }
+    // Strip provider prefixes (e.g. us.anthropic.claude-...)
+    const wrapper = /^(?:(?:us|eu|apac|global)\.)?(?:anthropic|google)\./;
+    if (wrapper.test(m)) {
+        m = m.replace(wrapper, '').replace(/-v\d+(?::\d+)?$/, '');
+    }
+    // Replace spaces and dots with dashes
+    m = m.replace(/[\s.]+/g, '-');
+    // Strip claude- prefix
+    m = m.replace(/^claude-/, '');
+    // Strip snapshot dates (-20260101 or @20260101)
+    m = m.replace(/[-@]20\d{6}$/, '');
+    // Strip AGY effort suffixes (-low, -medium, -high, -xhigh, -max)
+    m = m.replace(/-(?:low|medium|high|xhigh|max)$/, '');
+    // Strip orchestrator variant suffixes (gemini-pro-orchestrator-neon -> gemini-pro-orchestrator)
+    m = m.replace(/^gemini-pro-orchestrator-(?:neon|carbon|argon)$/, 'gemini-pro-orchestrator');
+    return m;
+}
+export function loadPriceTable(pricesFilePath = getPricesPath(), overrideEnv = process.env.CACHE_TAX_PRICES) {
+    let defaultTtlMs = DEFAULT_TTL_MS;
+    let effective = null;
+    const families = Object.create(null);
+    try {
+        const raw = JSON.parse(fs.readFileSync(pricesFilePath, 'utf8'));
+        if (typeof raw.effective === 'string')
+            effective = raw.effective;
+        if (typeof raw.defaultTtlSec === 'number' && raw.defaultTtlSec > 0) {
+            defaultTtlMs = raw.defaultTtlSec * 1000;
+        }
+        for (const [k, v] of Object.entries(raw.families ?? {})) {
+            const key = k.toLowerCase();
+            const norm = normalizeEntry(key, v, defaultTtlMs);
+            if (norm)
+                families[key] = norm;
+        }
+    }
+    catch {
+        // Missing/malformed prices.json leaves table empty -> n/a dollars
+    }
+    if (overrideEnv) {
+        try {
+            const extra = JSON.parse(overrideEnv);
+            for (const [k, v] of Object.entries(extra ?? {})) {
+                const key = normalizeModelFamily(k) || k.toLowerCase();
+                const norm = normalizeEntry(key, v, defaultTtlMs);
+                if (norm)
+                    families[key] = norm;
+            }
+        }
+        catch {
+            // Ignore malformed CACHE_TAX_PRICES override
+        }
+    }
+    return { effective, defaultTtlMs, families };
+}
+export function resolvePrice(model, contextTokens, table) {
+    const t = table ?? loadPriceTable();
+    const family = normalizeModelFamily(model);
+    if (!family || !Object.hasOwn(t.families, family))
+        return null;
+    const entry = t.families[family];
+    const ctx = Math.max(0, Number(contextTokens) || 0);
+    const tier = entry.tiers.find((x) => x.maxContext == null || ctx <= x.maxContext) ?? entry.tiers[entry.tiers.length - 1];
+    return {
+        family,
+        quotaGroup: entry.quotaGroup,
+        ttlMs: entry.ttlMs,
+        read: tier.read,
+        write: tier.write,
+        input: tier.input,
+        output: tier.output,
+    };
+}
+export function quotaGroupForModel(model, table) {
+    const resolved = resolvePrice(model, 0, table);
+    if (resolved)
+        return resolved.quotaGroup;
+    const family = normalizeModelFamily(model);
+    return inferQuotaGroup(family);
+}
+export function coldRewriteUsd(model, contextTokens, table) {
+    const p = resolvePrice(model, contextTokens, table);
+    if (!p || contextTokens <= 0)
+        return null;
+    return (contextTokens * p.write) / 1e6;
+}
+export function warmReadUsd(model, contextTokens, table) {
+    const p = resolvePrice(model, contextTokens, table);
+    if (!p || contextTokens <= 0)
+        return null;
+    return (contextTokens * p.read) / 1e6;
+}
+export function requestCostUsd(usage, price) {
+    return ((usage.cacheRead * price.read +
+        usage.cacheWrite * price.write +
+        usage.input * price.input +
+        usage.output * price.output) /
+        1e6);
+}
+export function breakEvenPings(model, contextTokens, table) {
+    const p = resolvePrice(model, contextTokens, table);
+    if (!p || contextTokens <= 0 || p.read <= 0)
+        return null;
+    return Math.floor(p.write / p.read);
+}

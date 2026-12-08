@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Cache Tax for AGY">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="100%" stop-color="#172033"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#34D399" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FB923C" stop-opacity="0.9"/>
+    </linearGradient>
+    <linearGradient id="topFace" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="leftFace" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="rightFace" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Rounded dark emblem card (safe 10% padding for AGY plugin icon) -->
+  <rect x="24" y="24" width="208" height="208" rx="48" fill="url(#bg)" stroke="#334155" stroke-width="3"/>
+
+  <!-- Antigravity orbital ring behind cube -->
+  <ellipse cx="128" cy="132" rx="84" ry="30" transform="rotate(-18 128 132)" fill="none" stroke="url(#ring)" stroke-width="4.5" stroke-opacity="0.7" filter="url(#glow)"/>
+
+  <!-- Isometric Cache Cube -->
+  <polygon points="128,58 186,91 128,124 70,91" fill="url(#topFace)"/>
+  <polygon points="70,91 128,124 128,190 70,157" fill="url(#leftFace)"/>
+  <polygon points="186,91 128,124 128,190 186,157" fill="url(#rightFace)"/>
+
+  <!-- Crisp cube wireframe highlights -->
+  <path d="M128,58 L186,91 L186,157 L128,190 L70,157 L70,91 Z" fill="none" stroke="#F8FAFC" stroke-width="3" stroke-linejoin="round" stroke-opacity="0.85"/>
+  <path d="M70,91 L128,124 L186,91 M128,124 L128,190" fill="none" stroke="#F8FAFC" stroke-width="2.5" stroke-opacity="0.7"/>
+
+  <!-- Warmth spark / lightning bolt on top facet -->
+  <polygon points="131,73 116,92 127,92 124,108 140,89 129,89" fill="#0B1220" fill-opacity="0.85"/>
+
+  <!-- Orbital satellite dot -->
+  <circle cx="204" cy="107" r="6" fill="#F8FAFC" filter="url(#glow)"/>
+</svg>

@@ -1,0 +1,101 @@
+{
+  "effective": "2026-12-08",
+  "notes": "API-equivalent list rates ($ per 1M tokens) and default prompt cache TTL (seconds). Subscription users on AGY are quota-billed, so dollars act as a yardstick alongside native 5h/weekly quota limits. Override via CACHE_TAX_PRICES or CACHE_TAX_PRICES_FILE.",
+  "defaultTtlSec": 3600,
+  "families": {
+    "gemini-4-neon": {
+      "quotaGroup": "gemini",
+      "ttlSec": 3600,
+      "tiers": [
+        { "maxContext": 200000, "read": 0.25, "write": 2.5, "input": 2.5, "output": 15.0 },
+        { "maxContext": null, "read": 0.50, "write": 5.0, "input": 5.0, "output": 22.5 }
+      ]
+    },
+    "gemini-4-carbon": {
+      "quotaGroup": "gemini",
+      "ttlSec": 3600,
+      "tiers": [
+        { "maxContext": 200000, "read": 0.15, "write": 1.5, "input": 1.5, "output": 10.0 },
+        { "maxContext": null, "read": 0.30, "write": 3.0, "input": 3.0, "output": 15.0 }
+      ]
+    },
+    "gemini-4-hydrogen": {
+      "quotaGroup": "gemini",
+      "ttlSec": 3600,
+      "tiers": [
+        { "maxContext": 200000, "read": 0.05, "write": 0.5, "input": 0.5, "output": 3.0 },
+        { "maxContext": null, "read": 0.10, "write": 1.0, "input": 1.0, "output": 4.5 }
+      ]
+    },
+    "gemini-pro-orchestrator": {
+      "quotaGroup": "gemini",
+      "ttlSec": 3600,
+      "tiers": [
+        { "maxContext": 200000, "read": 0.25, "write": 2.5, "input": 2.5, "output": 15.0 },
+        { "maxContext": null, "read": 0.50, "write": 5.0, "input": 5.0, "output": 22.5 }
+      ]
+    },
+    "gemini-3-6-flash": {
+      "quotaGroup": "gemini",
+      "ttlSec": 3600,
+      "read": 0.05,
+      "write": 0.5,
+      "input": 0.5,
+      "output": 3.0
+    },
+    "gemini-3-5-pro": {
+      "quotaGroup": "gemini",
+      "ttlSec": 3600,
+      "tiers": [
+        { "maxContext": 200000, "read": 0.20, "write": 2.0, "input": 2.0, "output": 12.0 },
+        { "maxContext": null, "read": 0.40, "write": 4.0, "input": 4.0, "output": 18.0 }
+      ]
+    },
+    "opus-5-5": {
+      "quotaGroup": "3p",
+      "ttlSec": 3600,
+      "read": 0.20,
+      "write": 8.0,
+      "input": 4.0,
+      "output": 20.0
+    },
+    "opus-5": {
+      "quotaGroup": "3p",
+      "ttlSec": 3600,
+      "read": 0.50,
+      "write": 10.0,
+      "input": 5.0,
+      "output": 25.0
+    },
+    "opus-4-8": { "quotaGroup": "3p", "ttlSec": 3600, "read": 0.50, "write": 10.0, "input": 5.0, "output": 25.0 },
+    "opus-4-7": { "quotaGroup": "3p", "ttlSec": 3600, "read": 0.50, "write": 10.0, "input": 5.0, "output": 25.0 },
+    "opus-4-6": { "quotaGroup": "3p", "ttlSec": 3600, "read": 0.50, "write": 10.0, "input": 5.0, "output": 25.0 },
+    "opus-4-5": { "quotaGroup": "3p", "ttlSec": 3600, "read": 0.50, "write": 10.0, "input": 5.0, "output": 25.0 },
+    "opus-4-1": { "quotaGroup": "3p", "ttlSec": 3600, "read": 1.50, "write": 30.0, "input": 15.0, "output": 75.0 },
+    "opus-4": { "quotaGroup": "3p", "ttlSec": 3600, "read": 1.50, "write": 30.0, "input": 15.0, "output": 75.0 },
+    "sonnet-5-5": {
+      "quotaGroup": "3p",
+      "ttlSec": 3600,
+      "read": 0.10,
+      "write": 4.0,
+      "input": 2.0,
+      "output": 10.0
+    },
+    "sonnet-5": { "quotaGroup": "3p", "ttlSec": 3600, "read": 0.20, "write": 4.0, "input": 2.0, "output": 10.0 },
+    "sonnet-4-6": { "quotaGroup": "3p", "ttlSec": 3600, "read": 0.30, "write": 6.0, "input": 3.0, "output": 15.0 },
+    "sonnet-4-5": { "quotaGroup": "3p", "ttlSec": 3600, "read": 0.30, "write": 6.0, "input": 3.0, "output": 15.0 },
+    "sonnet-4": { "quotaGroup": "3p", "ttlSec": 3600, "read": 0.30, "write": 6.0, "input": 3.0, "output": 15.0 },
+    "haiku-5-5": {
+      "quotaGroup": "3p",
+      "ttlSec": 3600,
+      "tiers": [
+        { "maxContext": 100000, "read": 0.01, "write": 0.20, "input": 0.10, "output": 0.50 },
+        { "maxContext": null, "read": 0.05, "write": 1.00, "input": 0.50, "output": 2.50 }
+      ]
+    },
+    "haiku-4-5": { "quotaGroup": "3p", "ttlSec": 3600, "read": 0.10, "write": 2.0, "input": 1.0, "output": 5.0 },
+    "fable-5-2": { "quotaGroup": "3p", "ttlSec": 3600, "read": 0.20, "write": 16.0, "input": 8.0, "output": 40.0 },
+    "fable-5-1": { "quotaGroup": "3p", "ttlSec": 3600, "read": 0.25, "write": 20.0, "input": 10.0, "output": 50.0 },
+    "fable-5": { "quotaGroup": "3p", "ttlSec": 3600, "read": 1.00, "write": 20.0, "input": 10.0, "output": 50.0 }
+  }
+}

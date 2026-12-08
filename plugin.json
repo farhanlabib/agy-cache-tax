@@ -1,0 +1,30 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "cache-tax",
+  "displayName": "Cache Tax",
+  "version": "1.0.0",
+  "description": "Prevent cold prompt cache rewrites in Antigravity with pre-send guards, live single-line TTL & 5h/weekly quota bars, and opt-in keepwarm pings.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/cache-tax",
+    "/keepwarm 90m",
+    "/cache-tax guard limits"
+  ],
+  "author": {
+    "name": "Md. Farhan Labib",
+    "email": "farhan.labib4@gmail.com",
+    "url": "https://github.com/farhanlabib"
+  },
+  "homepage": "https://github.com/farhanlabib/agy-cache-tax",
+  "repository": "https://github.com/farhanlabib/agy-cache-tax",
+  "license": "MIT",
+  "keywords": [
+    "cache",
+    "prompt-cache",
+    "tokens",
+    "cost",
+    "quota",
+    "keepwarm",
+    "statusline"
+  ]
+}
