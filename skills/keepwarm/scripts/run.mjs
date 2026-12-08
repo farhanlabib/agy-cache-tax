@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cliPath = path.resolve(__dirname, '..', '..', '..', 'scripts', 'cli.js');
 const args = process.argv.slice(2);
-if (process.env.ANTIGRAVITY_CONVERSATION_ID && !args.includes('--sid')) {
+if (process.env.ANTIGRAVITY_CONVERSATION_ID && !args.includes('--sid') && !args.includes('--conversation')) {
   args.push('--sid', process.env.ANTIGRAVITY_CONVERSATION_ID);
 }
 

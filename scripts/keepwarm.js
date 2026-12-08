@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
 import { DEFAULT_PING_EVERY_MS, DEFAULT_WINDOW_MS, fmtDuration, fmtTok, fmtUsd, HOUR_MS, MAX_PING_MS, MAX_WINDOW_MS, MIN_PING_MS, parseDuration, } from './duration.js';
 import { getPluginRoot } from './paths.js';
@@ -75,10 +75,11 @@ export function estimateNextPingUsd(session, model, ctx) {
     const estimates = [];
     for (const r of session.warmReceipts) {
         const write = Math.min(r.write, WARM_WRITE_SHARE * ctx);
-        const price = resolvePrice(model, ctx + write + r.input);
+        const input = Math.min(r.input, WARM_WRITE_SHARE * ctx);
+        const price = resolvePrice(model, ctx + write + input);
         if (!price)
             continue;
-        estimates.push(requestCostUsd({ cacheRead: ctx, cacheWrite: write, input: r.input, output: r.output }, price));
+        estimates.push(requestCostUsd({ cacheRead: ctx, cacheWrite: write, input, output: r.output }, price));
     }
     return estimates.length ? Math.min(...estimates) : null;
 }
@@ -86,9 +87,12 @@ export function estimateNextPingUsd(session, model, ctx) {
 export function isOverPingFloorBudget(session, cfg, model, ctx) {
     if (cfg.pingFloor <= 0 || ctx <= 0)
         return false;
+    if (session.idleSpentUsd == null) {
+        return (session.idlePingsCount ?? 0) >= Math.max(1, Math.floor(10 / cfg.pingFloor));
+    }
     const rewrite = coldRewriteUsd(model, ctx);
     const nextPing = estimateNextPingUsd(session, model, ctx);
-    if (rewrite == null || nextPing == null || session.idleSpentUsd == null)
+    if (rewrite == null || nextPing == null)
         return false;
     return session.idleSpentUsd + nextPing >= rewrite / cfg.pingFloor;
 }
@@ -103,12 +107,38 @@ export function isProcessAlive(pid) {
         return false;
     }
 }
+export function isDaemonProcessAlive(pid, sid) {
+    if (!isProcessAlive(pid) || !pid)
+        return false;
+    if (process.platform === 'win32')
+        return true;
+    try {
+        const cmd = execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
+            encoding: 'utf8',
+            timeout: 1000,
+            stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+        if (!cmd)
+            return false;
+        if (!cmd.includes('daemon.js'))
+            return false;
+        if (sid && !cmd.includes(sid))
+            return false;
+        return true;
+    }
+    catch (err) {
+        const code = err && typeof err === 'object' && 'code' in err ? err.code : undefined;
+        if (code === 'ENOENT')
+            return true;
+        return false;
+    }
+}
 export function stopDaemonProcess(session) {
     if (!session.daemonPid)
         return false;
     const pid = session.daemonPid;
     session.daemonPid = null;
-    if (!isProcessAlive(pid))
+    if (!isDaemonProcessAlive(pid, session.sid))
         return false;
     try {
         process.kill(pid, 'SIGTERM');
@@ -122,7 +152,7 @@ export function stopDaemonProcess(session) {
 export function ensureDaemonRunning(session) {
     if (process.env.CACHE_TAX_NO_DAEMON === '1')
         return null;
-    if (isProcessAlive(session.daemonPid))
+    if (isDaemonProcessAlive(session.daemonPid, session.sid))
         return session.daemonPid;
     const daemonScript = path.join(getPluginRoot(), 'scripts', 'daemon.js');
     try {
@@ -148,10 +178,14 @@ export function armKeepwarmSession(params) {
     session.everyMs = everyMs;
     session.stopped = null;
     session.pingSkipped = false;
-    if (params.spawnDaemon !== false) {
-        ensureDaemonRunning(session);
+    if (!isDaemonProcessAlive(session.daemonPid, session.sid)) {
+        session.daemonPid = null;
     }
     saveSessionState(session);
+    if (params.spawnDaemon !== false) {
+        ensureDaemonRunning(session);
+        saveSessionState(session);
+    }
     const shortWindowNote = durationMs < everyMs
         ? ` Note: window (${fmtDuration(durationMs)}) ends before the first ping (${fmtDuration(everyMs)}) is due.`
         : '';
@@ -181,7 +215,7 @@ export function disarmKeepwarmSession(params) {
  * Send one lightweight keepwarm ping to an existing AGY conversation via headless `agy -r <sid> -p`.
  * Verifies real token usage and whether the ping hit the warm prefix.
  */
-export async function executeWarmPing(session) {
+export async function executeWarmPing(session, options) {
     const agyBin = process.env.CACHE_TAX_AGY_BIN || 'agy';
     const before = readLastUsage(session.transcriptPath).lastUsage;
     const args = [
@@ -193,7 +227,7 @@ export async function executeWarmPing(session) {
         PING_PROMPT,
     ];
     const execResult = await new Promise((resolve) => {
-        execFile(agyBin, args, {
+        const child = execFile(agyBin, args, {
             cwd: session.cwd || process.cwd(),
             timeout: 90_000,
             maxBuffer: 4 * 1024 * 1024,
@@ -202,14 +236,17 @@ export async function executeWarmPing(session) {
             const code = err && 'code' in err && typeof err.code === 'number' ? err.code : err ? 1 : 0;
             resolve({ stdout: stdout ?? '', stderr: stderr ?? '', code, err: err ?? undefined });
         });
+        options?.onChild?.(child);
     });
     const combinedErr = `${execResult.stderr}\n${execResult.stdout}`.trim();
-    const isRetryableHttp = /\b(429|500|502|503|504|529|unavailable|rate.?limit|overloaded|capacity)\b/i.test(combinedErr);
+    const timedOut = Boolean(execResult.err && 'killed' in execResult.err && execResult.err.killed) ||
+        /\bETIMEDOUT\b/i.test(combinedErr);
+    const isRetryableHttp = timedOut || /\b(429|500|502|503|504|529|unavailable|rate.?limit|overloaded|capacity)\b/i.test(combinedErr);
     if (execResult.code !== 0) {
         return {
             ok: false,
             retryable: isRetryableHttp,
-            reason: `agy ping failed (exit ${execResult.code}): ${(execResult.stderr || execResult.err?.message || 'unknown error').slice(0, 140)}`,
+            reason: `agy ping failed (exit ${execResult.code}): ${(execResult.stderr || execResult.err?.message || (timedOut ? 'timed out' : 'unknown error')).slice(0, 140)}`,
         };
     }
     let parsed = null;
@@ -248,13 +285,13 @@ export async function executeWarmPing(session) {
     const receipt = {
         at: Date.now(),
         read: cacheRead,
-        write: cacheWrite > 0 ? cacheWrite : input,
+        write: cacheWrite,
         input,
         output,
         usd,
         warm,
         model,
     };
-    appendLog(`ping sid=${session.sid} warm=${warm} read=${fmtTok(cacheRead)} write=${fmtTok(receipt.write)} usd=${fmtUsd(usd)}`);
+    appendLog(`ping sid=${session.sid} warm=${warm} read=${fmtTok(cacheRead)} write=${fmtTok(receipt.write || receipt.input)} usd=${fmtUsd(usd)}`);
     return { ok: true, receipt };
 }

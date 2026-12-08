@@ -40,6 +40,7 @@ export type GlobalConfig = {
   pingFloor: number;
   bigTokens: number;
   ttlMs: number;
+  ttlOverride?: boolean;
   defaultEveryMs: number;
 };
 
@@ -74,9 +75,11 @@ export type SessionState = {
   testOnce: boolean;
   coldWritePending: boolean;
   lastScoredStepIdx: number;
+  lastScoredTs?: number;
   lastPing: PingReceipt | null;
   warmReceipts: PingReceipt[];
   idleSpentUsd: number | null;
+  idlePingsCount?: number;
   pingSkipped: boolean;
   pingsCount: number;
   pingsUsd: number;
@@ -87,6 +90,7 @@ export type SessionState = {
   cachedColdWriteUsd?: number | null;
   lastLiveUsageAt?: number;
   lastLiveTotalTok?: number;
+  lastLiveCtx?: number;
   updatedAt: number;
 };
 

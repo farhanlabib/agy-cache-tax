@@ -1,6 +1,6 @@
 import { fmtDuration, fmtTok, fmtTokExact, fmtUsd } from './duration.js';
 import { effectiveTtlMs, isCacheCold } from './guard.js';
-import { isProcessAlive } from './keepwarm.js';
+import { isDaemonProcessAlive } from './keepwarm.js';
 import { breakEvenPings, coldRewriteUsd, resolvePrice, warmReadUsd } from './prices.js';
 import { formatQuotaSummary, windowsForModel } from './quota.js';
 import type { GlobalConfig, QuotaWindow, SessionState, TranscriptSummary } from './types.js';
@@ -31,7 +31,7 @@ export function renderKeepwarmStatus(params: {
   if (session.stopped) {
     lines.push(`Keepwarm: STOPPED (${session.stopped})`);
   } else if (session.deadline > now) {
-    const alive = isProcessAlive(session.daemonPid);
+    const alive = isDaemonProcessAlive(session.daemonPid, session.sid);
     const daemonLabel = alive ? `daemon pid ${session.daemonPid}` : 'daemon inactive';
     lines.push(
       `Keepwarm: ARMED — ${fmtDuration(session.deadline - now)} left (every ${fmtDuration(session.everyMs)}, ${daemonLabel})`,
@@ -44,6 +44,8 @@ export function renderKeepwarmStatus(params: {
         : summary.lastUsage.ts + session.everyMs;
       if (isCacheCold(summary.lastUsage, summary.compactedAfterLastTurn, cfg, now)) {
         lines.push(`  Next ping: cache is cold now — first ping ${fmtDuration(session.everyMs)} after your next turn`);
+      } else if (nextDue >= session.deadline) {
+        lines.push(`  Next ping: none (window ends in ${fmtDuration(session.deadline - now)} before next ping)`);
       } else {
         lines.push(`  Next ping: in ${fmtDuration(Math.max(0, nextDue - now))}`);
       }
@@ -62,7 +64,7 @@ export function renderKeepwarmStatus(params: {
   if (session.lastPing) {
     const p = session.lastPing;
     lines.push(
-      `Last ping: ${fmtDuration(now - p.at)} ago — read ${fmtTok(p.read)}, write ${fmtTok(p.write)}, ${fmtUsd(p.usd)} (${p.warm ? 'warm hit' : 'cold'})`,
+      `Last ping: ${fmtDuration(now - p.at)} ago — read ${fmtTok(p.read)}, write ${fmtTok(p.write > 0 ? p.write : p.input)}, ${fmtUsd(p.usd)} (${p.warm ? 'warm hit' : 'cold'})`,
     );
   }
 
@@ -115,7 +117,7 @@ export function renderStatusCard(params: {
     );
   }
 
-  const groupQuota = windowsForModel(quotaWindows, model);
+  const groupQuota = model ? windowsForModel(quotaWindows, model) : quotaWindows;
   lines.push(`Quota:     ${formatQuotaSummary(groupQuota.length ? groupQuota : quotaWindows, now)}`);
   lines.push(`Guard:     ${guardDescription(cfg)}`);
   lines.push(renderKeepwarmStatus({ session, cfg, summary, now }));
@@ -129,7 +131,7 @@ export function renderStatusCard(params: {
         : null;
     lines.push(
       `Session:   ${summary.requests} reqs · read ${fmtTok(summary.totalRead)} (${fmtUsd(summary.readUsd)}) · ` +
-        `uncached/write ${fmtTok(summary.totalWrite > 0 ? summary.totalWrite : summary.totalInput)} (${fmtUsd(summary.writeUsd)})`,
+        `uncached/write ${fmtTok(summary.totalWrite + summary.totalInput)} (${fmtUsd(summary.writeUsd)})`,
     );
     lines.push(
       `Cold tax:  ${summary.coldWrites.length} cold rewrite${summary.coldWrites.length === 1 ? '' : 's'}` +
@@ -140,10 +142,15 @@ export function renderStatusCard(params: {
   }
 
   if (session.pingsCount > 0) {
+    const allUnpriced = session.pingsUnpriced >= session.pingsCount;
+    const costLabel = allUnpriced ? 'n/a' : `~${fmtUsd(session.pingsUsd)}`;
+    const unpricedNote = allUnpriced
+      ? ', unpriced'
+      : session.pingsUnpriced > 0
+        ? `, ${session.pingsUnpriced} unpriced`
+        : '';
     lines.push(
-      `Pings:     ${session.pingsCount} ping${session.pingsCount === 1 ? '' : 's'} (~${fmtUsd(session.pingsUsd)}` +
-        (session.pingsUnpriced > 0 ? `, ${session.pingsUnpriced} unpriced` : '') +
-        `)`,
+      `Pings:     ${session.pingsCount} ping${session.pingsCount === 1 ? '' : 's'} (${costLabel}${unpricedNote})`,
     );
   }
 

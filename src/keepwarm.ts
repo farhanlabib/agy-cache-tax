@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { type ChildProcess, execFile, execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
 import {
   DEFAULT_PING_EVERY_MS,
@@ -104,10 +104,11 @@ export function estimateNextPingUsd(session: SessionState, model: string | null,
   const estimates: number[] = [];
   for (const r of session.warmReceipts) {
     const write = Math.min(r.write, WARM_WRITE_SHARE * ctx);
-    const price = resolvePrice(model, ctx + write + r.input);
+    const input = Math.min(r.input, WARM_WRITE_SHARE * ctx);
+    const price = resolvePrice(model, ctx + write + input);
     if (!price) continue;
     estimates.push(
-      requestCostUsd({ cacheRead: ctx, cacheWrite: write, input: r.input, output: r.output }, price),
+      requestCostUsd({ cacheRead: ctx, cacheWrite: write, input, output: r.output }, price),
     );
   }
   return estimates.length ? Math.min(...estimates) : null;
@@ -121,9 +122,12 @@ export function isOverPingFloorBudget(
   ctx: number,
 ): boolean {
   if (cfg.pingFloor <= 0 || ctx <= 0) return false;
+  if (session.idleSpentUsd == null) {
+    return (session.idlePingsCount ?? 0) >= Math.max(1, Math.floor(10 / cfg.pingFloor));
+  }
   const rewrite = coldRewriteUsd(model, ctx);
   const nextPing = estimateNextPingUsd(session, model, ctx);
-  if (rewrite == null || nextPing == null || session.idleSpentUsd == null) return false;
+  if (rewrite == null || nextPing == null) return false;
   return session.idleSpentUsd + nextPing >= rewrite / cfg.pingFloor;
 }
 
@@ -137,11 +141,31 @@ export function isProcessAlive(pid: number | null | undefined): boolean {
   }
 }
 
+export function isDaemonProcessAlive(pid: number | null | undefined, sid?: string): boolean {
+  if (!isProcessAlive(pid) || !pid) return false;
+  if (process.platform === 'win32') return true;
+  try {
+    const cmd = execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
+      encoding: 'utf8',
+      timeout: 1000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!cmd) return false;
+    if (!cmd.includes('daemon.js')) return false;
+    if (sid && !cmd.includes(sid)) return false;
+    return true;
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? (err as { code?: string }).code : undefined;
+    if (code === 'ENOENT') return true;
+    return false;
+  }
+}
+
 export function stopDaemonProcess(session: SessionState): boolean {
   if (!session.daemonPid) return false;
   const pid = session.daemonPid;
   session.daemonPid = null;
-  if (!isProcessAlive(pid)) return false;
+  if (!isDaemonProcessAlive(pid, session.sid)) return false;
   try {
     process.kill(pid, 'SIGTERM');
     return true;
@@ -153,7 +177,7 @@ export function stopDaemonProcess(session: SessionState): boolean {
 /** Spawn the detached background keepwarm worker for this session if not already running. */
 export function ensureDaemonRunning(session: SessionState): number | null {
   if (process.env.CACHE_TAX_NO_DAEMON === '1') return null;
-  if (isProcessAlive(session.daemonPid)) return session.daemonPid;
+  if (isDaemonProcessAlive(session.daemonPid, session.sid)) return session.daemonPid;
 
   const daemonScript = path.join(getPluginRoot(), 'scripts', 'daemon.js');
   try {
@@ -187,10 +211,15 @@ export function armKeepwarmSession(params: {
   session.stopped = null;
   session.pingSkipped = false;
 
-  if (params.spawnDaemon !== false) {
-    ensureDaemonRunning(session);
+  if (!isDaemonProcessAlive(session.daemonPid, session.sid)) {
+    session.daemonPid = null;
   }
   saveSessionState(session);
+
+  if (params.spawnDaemon !== false) {
+    ensureDaemonRunning(session);
+    saveSessionState(session);
+  }
 
   const shortWindowNote =
     durationMs < everyMs
@@ -249,7 +278,10 @@ type AgyPrintJson = {
  * Send one lightweight keepwarm ping to an existing AGY conversation via headless `agy -r <sid> -p`.
  * Verifies real token usage and whether the ping hit the warm prefix.
  */
-export async function executeWarmPing(session: SessionState): Promise<PingOutcome> {
+export async function executeWarmPing(
+  session: SessionState,
+  options?: { onChild?: (child: ChildProcess) => void },
+): Promise<PingOutcome> {
   const agyBin = process.env.CACHE_TAX_AGY_BIN || 'agy';
   const before = readLastUsage(session.transcriptPath).lastUsage;
   const args = [
@@ -262,7 +294,7 @@ export async function executeWarmPing(session: SessionState): Promise<PingOutcom
   ];
 
   const execResult = await new Promise<{ stdout: string; stderr: string; code: number | null; err?: Error }>((resolve) => {
-    execFile(
+    const child = execFile(
       agyBin,
       args,
       {
@@ -276,16 +308,21 @@ export async function executeWarmPing(session: SessionState): Promise<PingOutcom
         resolve({ stdout: stdout ?? '', stderr: stderr ?? '', code, err: err ?? undefined });
       },
     );
+    options?.onChild?.(child);
   });
 
   const combinedErr = `${execResult.stderr}\n${execResult.stdout}`.trim();
-  const isRetryableHttp = /\b(429|500|502|503|504|529|unavailable|rate.?limit|overloaded|capacity)\b/i.test(combinedErr);
+  const timedOut =
+    Boolean(execResult.err && 'killed' in execResult.err && (execResult.err as { killed?: boolean }).killed) ||
+    /\bETIMEDOUT\b/i.test(combinedErr);
+  const isRetryableHttp =
+    timedOut || /\b(429|500|502|503|504|529|unavailable|rate.?limit|overloaded|capacity)\b/i.test(combinedErr);
 
   if (execResult.code !== 0) {
     return {
       ok: false,
       retryable: isRetryableHttp,
-      reason: `agy ping failed (exit ${execResult.code}): ${(execResult.stderr || execResult.err?.message || 'unknown error').slice(0, 140)}`,
+      reason: `agy ping failed (exit ${execResult.code}): ${(execResult.stderr || execResult.err?.message || (timedOut ? 'timed out' : 'unknown error')).slice(0, 140)}`,
     };
   }
 
@@ -331,7 +368,7 @@ export async function executeWarmPing(session: SessionState): Promise<PingOutcom
   const receipt: PingReceipt = {
     at: Date.now(),
     read: cacheRead,
-    write: cacheWrite > 0 ? cacheWrite : input,
+    write: cacheWrite,
     input,
     output,
     usd,
@@ -340,7 +377,7 @@ export async function executeWarmPing(session: SessionState): Promise<PingOutcom
   };
 
   appendLog(
-    `ping sid=${session.sid} warm=${warm} read=${fmtTok(cacheRead)} write=${fmtTok(receipt.write)} usd=${fmtUsd(usd)}`,
+    `ping sid=${session.sid} warm=${warm} read=${fmtTok(cacheRead)} write=${fmtTok(receipt.write || receipt.input)} usd=${fmtUsd(usd)}`,
   );
 
   return { ok: true, receipt };

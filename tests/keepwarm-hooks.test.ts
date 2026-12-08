@@ -3,17 +3,27 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { renderKeepwarmStatus, renderStatusCard } from '../src/card.js';
+import { resolveSessionContext, runCli } from '../src/cli.js';
 import { HOUR_MS, MINUTE_MS } from '../src/duration.js';
 import { handleHookEvent } from '../src/hook.js';
 import {
+  armKeepwarmSession,
   estimateNextPingUsd,
   isOverPingFloorBudget,
   parseKeepwarmCommand,
   PING_PROMPT,
 } from '../src/keepwarm.js';
 import { renderStatusLine } from '../src/statusline.js';
-import { ensureStatusLineAutoInstalled } from '../src/statusline-setup.js';
-import { defaultGlobalConfig, defaultSessionState, loadSessionState } from '../src/store.js';
+import { ensureStatusLineAutoInstalled, installStatusLineExplicit } from '../src/statusline-setup.js';
+import {
+  defaultGlobalConfig,
+  defaultSessionState,
+  loadGlobalConfig,
+  loadSessionState,
+  saveGlobalConfig,
+  saveSessionState,
+} from '../src/store.js';
 
 function withIsolatedEnv<T>(fn: (tmpDir: string) => T): T {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cache-tax-env-'));
@@ -281,5 +291,286 @@ test('auto-statusline installs automatically on SessionStart without overwriting
     assert.equal(ensureStatusLineAutoInstalled().changed, false);
     const preserved = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { statusLine?: Record<string, unknown> };
     assert.equal(preserved.statusLine?.command, '~/my-custom-bar.sh');
+
+    // --uninstall must NOT delete third-party statusLine
+    const uninstallMsg = installStatusLineExplicit(true);
+    assert.match(uninstallMsg, /preserved custom third-party statusLine/);
+    const stillPreserved = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { statusLine?: Record<string, unknown> };
+    assert.equal(stillPreserved.statusLine?.command, '~/my-custom-bar.sh');
+
+    // Malformed settings.json must NOT be overwritten
+    fs.writeFileSync(settingsPath, '{ broken json');
+    const errMsg = installStatusLineExplicit(false);
+    assert.match(errMsg, /malformed settings file/);
+    assert.equal(fs.readFileSync(settingsPath, 'utf8'), '{ broken json');
+  });
+});
+
+test('Stop(TERMINAL_CUSTOM_HOOK) preserves refuse-once ack, and <USER_REQUEST> wrapper is unwrapped everywhere', () => {
+  withIsolatedEnv((tmp) => {
+    const now = Date.parse('2026-12-08T10:00:00Z');
+    const tp = path.join(tmp, 'transcript.jsonl');
+    const coldTs = new Date(now - 90 * MINUTE_MS).toISOString();
+    fs.writeFileSync(
+      tp,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: coldTs,
+        model: 'gemini-4-neon-high',
+        input_tokens: 180_000,
+        cache_read_tokens: 0,
+        output_tokens: 400,
+      }) + '\n',
+    );
+
+    // Wrapped /compact must NOT be blocked
+    const compactHook = handleHookEvent(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-wrap',
+        transcriptPath: tp,
+        modelName: 'gemini-4-neon-high',
+        invocationNum: 0,
+        lastUserInput: '<USER_REQUEST>\n/compact\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nfoo\n</ADDITIONAL_METADATA>',
+      },
+      now,
+    );
+    assert.deepEqual(compactHook, {});
+
+    // Wrapped PING_PROMPT must NOT be blocked and must NOT reset idleSpentUsd on PostInvocation
+    const seeded = loadSessionState('conv-wrap', tp);
+    seeded.idleSpentUsd = 0.12;
+    seeded.idlePingsCount = 2;
+    saveSessionState(seeded);
+
+    const wrappedPingPre = handleHookEvent(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-wrap',
+        transcriptPath: tp,
+        modelName: 'gemini-4-neon-high',
+        invocationNum: 0,
+        lastUserInput: `<USER_REQUEST>\n${PING_PROMPT}\n</USER_REQUEST>`,
+      },
+      now,
+    );
+    assert.deepEqual(wrappedPingPre, {});
+
+    handleHookEvent(
+      {
+        hookEventName: 'PostInvocation',
+        conversationId: 'conv-wrap',
+        transcriptPath: tp,
+        modelName: 'gemini-4-neon-high',
+        lastUserInput: `<USER_REQUEST>\n${PING_PROMPT}\n</USER_REQUEST>`,
+      },
+      now,
+    );
+    assert.equal(loadSessionState('conv-wrap').idleSpentUsd, 0.12);
+
+    // Cold send refused -> Stop(TERMINAL_CUSTOM_HOOK) fires -> ackedLastRequestAt must stay set -> resend succeeds
+    const refused = handleHookEvent(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-wrap',
+        transcriptPath: tp,
+        modelName: 'gemini-4-neon-high',
+        invocationNum: 0,
+        lastUserInput: '<USER_REQUEST>\nContinue\n</USER_REQUEST>',
+      },
+      now,
+    );
+    assert.equal(refused.terminationBehavior, 'terminate');
+    assert.ok(loadSessionState('conv-wrap').ackedLastRequestAt > 0);
+
+    handleHookEvent(
+      {
+        hookEventName: 'Stop',
+        conversationId: 'conv-wrap',
+        transcriptPath: tp,
+        terminationReason: 'TERMINAL_CUSTOM_HOOK',
+        lastUserInput: '<USER_REQUEST>\nContinue\n</USER_REQUEST>',
+      },
+      now + 100,
+    );
+    assert.ok(loadSessionState('conv-wrap').ackedLastRequestAt > 0);
+
+    const resent = handleHookEvent(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-wrap',
+        transcriptPath: tp,
+        modelName: 'gemini-4-neon-high',
+        invocationNum: 0,
+        lastUserInput: '<USER_REQUEST>\nContinue\n</USER_REQUEST>',
+      },
+      now + 5_000,
+    );
+    assert.deepEqual(resent, {});
+  });
+});
+
+test('Gemini estimateNextPingUsd does not double-count input, and unpriced pingFloor still caps', () => {
+  const cfg = defaultGlobalConfig();
+  cfg.pingFloor = 2;
+  const session = defaultSessionState('s-gem');
+  session.warmReceipts = [
+    { at: 1, read: 100_000, write: 0, input: 2_000, output: 10, usd: 0.03015, warm: true, model: 'gemini-4-neon-high' },
+  ];
+  const next = estimateNextPingUsd(session, 'gemini-4-neon-high', 100_000);
+  assert.ok(next != null && Math.abs(next - 0.03015) < 0.0001);
+
+  session.idleSpentUsd = null;
+  session.idlePingsCount = 5;
+  assert.equal(isOverPingFloorBudget(session, cfg, 'unknown-model', 100_000), true);
+});
+
+test('cold-slash config, SessionStart always+cold, statusLine group consistency, CLI & card fixes', () => {
+  withIsolatedEnv((tmp) => {
+    const now = Date.parse('2026-12-08T10:00:00Z');
+    const tp = path.join(tmp, 'transcript.jsonl');
+    fs.writeFileSync(
+      tp,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 90 * MINUTE_MS).toISOString(),
+        model: 'gemini-4-neon-high',
+        input_tokens: 180_000,
+        cache_read_tokens: 0,
+        output_tokens: 400,
+      }) + '\n',
+    );
+
+    // Cold-slash config ttl works without hitting model
+    const slashCfg = handleHookEvent(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-cfg',
+        transcriptPath: tp,
+        invocationNum: 0,
+        lastUserInput: '/cache-tax config ttl 15m',
+      },
+      now,
+    );
+    assert.equal(slashCfg.terminationBehavior, 'terminate');
+    assert.equal(loadGlobalConfig().ttlOverride, true);
+    assert.equal(loadGlobalConfig().ttlMs, 15 * MINUTE_MS);
+
+    // Reset ttl to default via CLI & validate ping-floor / CACHE_TAX_BIG
+    assert.equal(runCli(['config', 'ttl', 'default']).exitCode, 0);
+    assert.equal(loadGlobalConfig().ttlOverride, false);
+    assert.equal(runCli(['config', 'ping-floor', '']).exitCode, 1);
+
+    const prevBig = process.env.CACHE_TAX_BIG;
+    process.env.CACHE_TAX_BIG = '-100';
+    assert.equal(defaultGlobalConfig().bigTokens, 50_000);
+    if (prevBig === undefined) delete process.env.CACHE_TAX_BIG;
+    else process.env.CACHE_TAX_BIG = prevBig;
+
+    // SessionStart arms always mode even on cold resume
+    const gcfg = loadGlobalConfig();
+    gcfg.always = true;
+    saveGlobalConfig(gcfg);
+    const startOut = handleHookEvent(
+      {
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-always-cold',
+        transcriptPath: tp,
+        modelName: 'gemini-4-neon-high',
+      },
+      now,
+    );
+    assert.ok(startOut.injectSteps?.length);
+    assert.ok(loadSessionState('conv-always-cold').deadline > now);
+
+    // resolveSessionContext with explicit --sid never borrows unrelated transcript
+    const brainDir = path.join(tmp, 'brain');
+    const otherTx = path.join(brainDir, 'other-conv', '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(otherTx), { recursive: true });
+    fs.writeFileSync(otherTx, '{}\n');
+    const prevBrain = process.env.CACHE_TAX_BRAIN_DIR;
+    process.env.CACHE_TAX_BRAIN_DIR = brainDir;
+    try {
+      const resolved = resolveSessionContext({ sid: 'brand-new-sid' });
+      assert.equal(resolved.sid, 'brand-new-sid');
+      assert.equal(resolved.transcriptPath, '');
+    } finally {
+      if (prevBrain === undefined) delete process.env.CACHE_TAX_BRAIN_DIR;
+      else process.env.CACHE_TAX_BRAIN_DIR = prevBrain;
+    }
+
+    // StatusLine: single-group selection, expired reset label, live fallback countdown, ping deadline omission
+    const prevNoColor = process.env.NO_COLOR;
+    process.env.NO_COLOR = '1';
+    try {
+      const mixedLine = renderStatusLine(
+        {
+          terminal_width: 120,
+          quota: {
+            '3p-5h': { remaining_fraction: 0.9, reset_time: '2026-12-08T12:00:00Z' },
+            'gemini-5h': { remaining_fraction: 0.5, reset_time: '2026-12-08T09:00:00Z' },
+            'gemini-weekly': { remaining_fraction: 0.7, reset_time: '2026-12-13T00:00:00Z' },
+          },
+        },
+        now,
+      );
+      assert.match(mixedLine, /5h reset/);
+      assert.match(mixedLine, /wk \[######--\] 70%/);
+
+      // Live fallback with total_input_tokens: 0 counts down instead of staying frozen at 1h00m
+      const live1 = renderStatusLine(
+        {
+          conversation_id: 'conv-live-0',
+          transcript_path: path.join(tmp, 'missing.jsonl'),
+          model: { id: 'gemini-4-neon-high' },
+          context_window: {
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            current_usage: { input_tokens: 60_000 },
+          },
+        },
+        now,
+      );
+      assert.match(live1, /\[warm\] 1h00m/);
+      const live2 = renderStatusLine(
+        {
+          conversation_id: 'conv-live-0',
+          transcript_path: path.join(tmp, 'missing.jsonl'),
+          model: { id: 'gemini-4-neon-high' },
+          context_window: {
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            current_usage: { input_tokens: 60_000 },
+          },
+        },
+        now + 15 * MINUTE_MS,
+      );
+      assert.match(live2, /\[warm\] 45m/);
+    } finally {
+      if (prevNoColor === undefined) delete process.env.NO_COLOR;
+      else process.env.NO_COLOR = prevNoColor;
+    }
+
+    // Card: unpriced pings show n/a, and short deadline omits impossible next ping
+    const unpricedSess = defaultSessionState('s-unpriced', tp);
+    armKeepwarmSession({ session: unpricedSess, cfg: defaultGlobalConfig(), durationMs: 20 * MINUTE_MS, everyMs: 50 * MINUTE_MS, now, spawnDaemon: false });
+    unpricedSess.pingsCount = 2;
+    unpricedSess.pingsUnpriced = 2;
+    unpricedSess.pingsUsd = 0;
+    const cardText = renderStatusCard({
+      sid: 's-unpriced',
+      session: unpricedSess,
+      cfg: defaultGlobalConfig(),
+      summary: null,
+      quotaWindows: [],
+      now,
+    });
+    assert.match(cardText, /Pings:\s+2 pings \(n\/a, unpriced\)/);
+    const kwText = renderKeepwarmStatus({ session: unpricedSess, cfg: defaultGlobalConfig(), summary: { requests: 1, totalInput: 1000, totalRead: 0, totalWrite: 0, totalOutput: 0, readUsd: 0, writeUsd: 0, unpricedRequests: 0, coldWrites: [], lastUsage: { ts: now - MINUTE_MS, stepIndex: 1, model: 'gemini-4-neon-high', input: 1000, cacheRead: 0, cacheWrite: 0, output: 0, ctx: 1000 }, compactedAfterLastTurn: false, lastCompaction: null }, now });
+    assert.match(kwText, /Next ping: none/);
   });
 });

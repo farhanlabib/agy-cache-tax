@@ -109,3 +109,45 @@ test('readLastUsage detects compaction boundary after last model turn', () => {
   assert.equal(tail.compactedAfterLastTurn, true);
   assert.equal(tail.lastCompaction?.stepIndex, 2);
 });
+
+test('scanTranscript bills Claude cacheWrite and uncached input at distinct rates and expands tail >4MB', () => {
+  const claudeTx = writeTempTranscript([
+    {
+      type: 'assistant',
+      timestamp: '2026-12-08T06:00:00Z',
+      message: {
+        model: 'claude-opus-5-5-high',
+        usage: {
+          input_tokens: 100_000,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 100_000,
+          output_tokens: 500,
+        },
+      },
+    },
+  ]);
+
+  const claudeSummary = scanTranscript(claudeTx);
+  assert.ok(claudeSummary);
+  // opus-5-5: input=$4/MTok, write=$8/MTok -> 100k*4/1e6 + 100k*8/1e6 = $1.20
+  assert.ok(claudeSummary.writeUsd != null && Math.abs(claudeSummary.writeUsd - 1.2) < 1e-6);
+
+  // Expanding >4MB tail read finds usage even when >4MB of trailing non-usage rows follow it
+  const bigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cache-tax-bigtx-'));
+  const bigFile = path.join(bigDir, 'transcript.jsonl');
+  const firstRow = JSON.stringify({
+    step_index: 1,
+    source: 'MODEL',
+    type: 'PLANNER_RESPONSE',
+    created_at: '2026-12-08T08:00:00Z',
+    model: 'gemini-4-neon-high',
+    input_tokens: 120_000,
+    cache_read_tokens: 0,
+    output_tokens: 200,
+  });
+  const padRow = JSON.stringify({ type: 'USER_INPUT', content: 'x'.repeat(100_000) });
+  fs.writeFileSync(bigFile, firstRow + '\n' + Array.from({ length: 50 }, () => padRow).join('\n') + '\n', 'utf8');
+  const bigTail = readLastUsage(bigFile);
+  assert.ok(bigTail.lastUsage);
+  assert.equal(bigTail.lastUsage.ctx, 120_000);
+});

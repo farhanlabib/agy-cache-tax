@@ -1,8 +1,9 @@
 #!/usr/bin/env node
+import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fmtDuration, fmtTok, fmtUsd, MIN_PING_MS } from './duration.js';
-import { effectiveTtlMs, isCacheCold } from './guard.js';
+import { effectiveTtlMs } from './guard.js';
 import { executeWarmPing, isOverPingFloorBudget, MAX_PING_RETRIES } from './keepwarm.js';
 import { findTranscriptByConversationId } from './paths.js';
 import { appendLog, loadGlobalConfig, loadSessionState, saveSessionState } from './store.js';
@@ -21,13 +22,49 @@ async function runDaemon(sid: string): Promise<void> {
   if (!sid) return;
   let retries = 0;
   let retryReason = '';
+  let activeChild: ChildProcess | null = null;
+  let shuttingDown = false;
+
+  const onSignal = (): void => {
+    shuttingDown = true;
+    if (activeChild) {
+      try {
+        activeChild.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      activeChild = null;
+    }
+    try {
+      const s = loadSessionState(sid);
+      if (s.daemonPid === process.pid) {
+        s.daemonPid = null;
+        saveSessionState(s);
+      }
+    } catch {
+      // ignore
+    }
+    process.exit(0);
+  };
+  process.on('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
 
   appendLog(`daemon started pid=${process.pid} sid=${sid}`);
 
-  while (true) {
+  while (!shuttingDown) {
     const now = Date.now();
     const cfg = loadGlobalConfig();
-    const session = loadSessionState(sid);
+    let session = loadSessionState(sid);
+
+    // Handle parent-spawn race where parent hasn't persisted daemonPid yet
+    if (session.daemonPid === null && session.deadline > now && !session.stopped) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      session = loadSessionState(sid);
+      if (session.daemonPid === null && session.deadline > Date.now() && !session.stopped) {
+        session.daemonPid = process.pid;
+        saveSessionState(session);
+      }
+    }
 
     // Exit if disarmed, stopped, expired, or superseded by a newer daemon
     if (!session.deadline || session.stopped || now >= session.deadline) {
@@ -62,10 +99,11 @@ async function runDaemon(sid: string): Promise<void> {
     }
 
     const ttl = effectiveTtlMs(lastUsage.model, cfg);
+    const effectiveLastTs = Math.max(lastUsage.ts, session.lastPing?.warm ? session.lastPing.at : 0);
 
     // If cache is already cold, do NOT send a ping (would trigger an expensive cold rewrite!).
     // Sleep and re-check periodically in case a user turn warms it again before deadline.
-    if (isCacheCold(lastUsage, compactedAfterLastTurn, cfg, now)) {
+    if (now - effectiveLastTs >= ttl) {
       retries = 0;
       const waitMs = Math.min(session.deadline - now, 60_000);
       await sleep(waitMs);
@@ -81,14 +119,16 @@ async function runDaemon(sid: string): Promise<void> {
           `daemon skipping ping sid=${sid}: idle spend ${fmtUsd(session.idleSpentUsd)} reached pingFloor=${cfg.pingFloor}`,
         );
       }
-      const untilCold = Math.max(5000, lastUsage.ts + ttl - now);
+      const untilCold = Math.max(5000, effectiveLastTs + ttl - now);
       await sleep(Math.min(session.deadline - now, untilCold, 60_000));
       continue;
     }
 
+    const effectiveEveryMs =
+      ttl > 2 * MIN_PING_MS ? Math.min(session.everyMs, ttl - 2 * MIN_PING_MS) : Math.max(MIN_PING_MS, Math.floor(ttl * 0.8));
     const lastActivityAt = Math.max(lastUsage.ts, session.lastPing?.at ?? 0);
-    const dueAt = lastActivityAt + session.everyMs;
-    const coldAt = lastActivityAt + ttl;
+    const dueAt = lastActivityAt + effectiveEveryMs;
+    const coldAt = effectiveLastTs + ttl;
 
     if (now < dueAt - 1000) {
       const sleepMs = Math.min(dueAt - now, session.deadline - now, 60_000);
@@ -107,7 +147,14 @@ async function runDaemon(sid: string): Promise<void> {
     }
 
     // Execute the warming ping
-    const outcome = await executeWarmPing(session);
+    const outcome = await executeWarmPing(session, {
+      onChild: (child) => {
+        activeChild = child;
+      },
+    });
+    activeChild = null;
+    if (shuttingDown) return;
+
     const freshSession = loadSessionState(sid, session.transcriptPath, session.cwd);
 
     // Abort update if user turned off keepwarm while ping was in flight
@@ -140,6 +187,7 @@ async function runDaemon(sid: string): Promise<void> {
     const r = outcome.receipt;
     freshSession.lastPing = r;
     freshSession.pingsCount++;
+    freshSession.idlePingsCount = (freshSession.idlePingsCount ?? 0) + 1;
     if (r.usd == null) {
       freshSession.pingsUnpriced++;
       freshSession.idleSpentUsd = null;
@@ -149,7 +197,7 @@ async function runDaemon(sid: string): Promise<void> {
     }
 
     if (!r.warm) {
-      freshSession.stopped = `ping read ${fmtTok(r.read)} and wrote ${fmtTok(r.write)} (${fmtUsd(r.usd)}), cache was already cold`;
+      freshSession.stopped = `ping read ${fmtTok(r.read)} and wrote ${fmtTok(r.write > 0 ? r.write : r.input)} (${fmtUsd(r.usd)}), cache was already cold`;
       freshSession.deadline = 0;
       freshSession.daemonPid = null;
       saveSessionState(freshSession);
@@ -163,7 +211,12 @@ async function runDaemon(sid: string): Promise<void> {
   }
 }
 
-const isEntry = process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1]);
+let isEntry = false;
+try {
+  isEntry = Boolean(process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]));
+} catch {
+  isEntry = false;
+}
 if (isEntry) {
   const sid = parseSidArg(process.argv.slice(2));
   runDaemon(sid).catch((err) => {

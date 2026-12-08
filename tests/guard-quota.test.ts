@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { HOUR_MS, MINUTE_MS } from '../src/duration.js';
-import { evaluateColdSend, parseGuardCommand } from '../src/guard.js';
-import { evaluateLimitsVerdict, parseQuotaFromAgyUsage, parseQuotaFromStatusLine } from '../src/quota.js';
+import { effectiveTtlMs, evaluateColdSend, parseGuardCommand } from '../src/guard.js';
+import {
+  evaluateLimitsVerdict,
+  mergeQuotaWindows,
+  parseQuotaFromAgyUsage,
+  parseQuotaFromStatusLine,
+} from '../src/quota.js';
 import { defaultGlobalConfig, defaultSessionState } from '../src/store.js';
 import type { QuotaWindow, UsagePoint } from '../src/types.js';
 
@@ -206,8 +211,57 @@ test('parseGuardCommand handles all subcommands', () => {
   const base = defaultGlobalConfig().guard;
   assert.equal(parseGuardCommand(['warn'], base).ok, true);
   assert.equal(parseGuardCommand(['refuse', '5'], base).ok, true);
+  assert.equal(parseGuardCommand(['refuse', '$'], base).ok, false);
+  assert.equal(parseGuardCommand(['refuse', ''], base).ok, false);
   assert.equal(parseGuardCommand(['limits', '20%', '$30'], base).ok, true);
+  assert.equal(parseGuardCommand(['limits', '20%', '30'], base).ok, false);
   assert.equal(parseGuardCommand(['default'], base).ok, true);
   assert.equal(parseGuardCommand(['test'], base).ok, true);
   assert.equal(parseGuardCommand(['bogus'], base).ok, false);
+});
+
+test('effectiveTtlMs honors custom ttl override even for listed models', () => {
+  const cfg = defaultGlobalConfig();
+  assert.equal(effectiveTtlMs('gemini-4-neon-high', cfg), HOUR_MS);
+
+  cfg.ttlMs = 5 * MINUTE_MS;
+  cfg.ttlOverride = true;
+  assert.equal(effectiveTtlMs('gemini-4-neon-high', cfg), 5 * MINUTE_MS);
+});
+
+test('parseQuotaFromAgyUsage skips disabled buckets and mergeQuotaWindows evicts disabled keys', () => {
+  const fromCli = parseQuotaFromAgyUsage(
+    {
+      command: {
+        data: {
+          groups: [
+            {
+              buckets: [
+                { id: '3p-weekly', remaining_fraction: 0, reset_time: '2026-12-10T02:23:07Z' },
+                { id: '3p-5h', disabled: true, remaining_fraction: 1 },
+              ],
+            },
+          ],
+        },
+      },
+    },
+    BASE_NOW,
+  );
+  assert.equal(fromCli.length, 1);
+  assert.equal(fromCli[0]!.id, '3p-weekly');
+
+  const held: QuotaWindow[] = [
+    {
+      id: '3p-5h',
+      group: '3p',
+      kind: 'five_hour',
+      percentUsed: 40,
+      remainingFraction: 0.6,
+      resetsAt: BASE_NOW + HOUR_MS,
+      readAt: BASE_NOW - MINUTE_MS,
+    },
+  ];
+  const merged = mergeQuotaWindows(held, fromCli, ['3p:five_hour']);
+  assert.equal(merged.some((w) => w.id === '3p-5h'), false);
+  assert.equal(merged.some((w) => w.id === '3p-weekly'), true);
 });
