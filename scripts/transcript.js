@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { expandHome } from './paths.js';
 import { loadPriceTable, resolvePrice } from './prices.js';
 const TAIL_BYTES = 4 * 1024 * 1024;
+const MAX_TAIL_BYTES = 32 * 1024 * 1024;
 /** A warm turn/ping reads the prefix and writes only its delta; a rewrite >= 10% of read means the prefix broke. */
 export const WARM_WRITE_SHARE = 0.1;
 export const MIN_COLD_REWRITE_TOKENS = 20_000;
@@ -92,13 +93,24 @@ export function detectRewrittenTokens(previousCtx, u) {
     if (u.ctx < previousCtx * 0.5)
         return 0;
     const missingPrior = Math.max(0, previousCtx - u.cacheRead);
-    const writeCarrier = u.cacheWrite > 0 ? u.cacheWrite : u.input;
+    const writeCarrier = u.cacheWrite + u.input;
     const rewritten = Math.min(writeCarrier, missingPrior);
     if (rewritten < MIN_COLD_REWRITE_TOKENS)
         return 0;
     if (u.cacheRead > 0 && rewritten < WARM_WRITE_SHARE * u.cacheRead)
         return 0;
     return rewritten;
+}
+function readExactSlice(fd, start, length) {
+    const buf = Buffer.allocUnsafe(length);
+    let offset = 0;
+    while (offset < length) {
+        const n = fs.readSync(fd, buf, offset, length - offset, start + offset);
+        if (n <= 0)
+            break;
+        offset += n;
+    }
+    return offset === length ? buf : buf.subarray(0, offset);
 }
 /**
  * Fast tail read of the newest model response and any compaction boundary after it.
@@ -118,31 +130,37 @@ export function readLastUsage(transcriptPath) {
         return { lastUsage: null, compactedAfterLastTurn: false, lastCompaction: null };
     }
     try {
-        const start = Math.max(0, size - TAIL_BYTES);
-        const buf = Buffer.alloc(size - start);
-        fs.readSync(fd, buf, 0, buf.length, start);
-        const lines = buf.toString('utf8').split('\n');
-        let lastCompaction = null;
-        for (let i = lines.length - 1; i >= 0; i--) {
-            const row = parseTranscriptRow(lines[i] ?? '');
-            if (!row)
-                continue;
-            if (row.kind === 'compaction') {
-                if (!lastCompaction)
-                    lastCompaction = row.boundary;
-                continue;
+        let windowBytes = TAIL_BYTES;
+        while (true) {
+            const start = Math.max(0, size - windowBytes);
+            const buf = readExactSlice(fd, start, size - start);
+            const lines = buf.toString('utf8').split('\n');
+            const minIdx = start > 0 ? 1 : 0;
+            let lastCompaction = null;
+            for (let i = lines.length - 1; i >= minIdx; i--) {
+                const row = parseTranscriptRow(lines[i] ?? '');
+                if (!row)
+                    continue;
+                if (row.kind === 'compaction') {
+                    if (!lastCompaction)
+                        lastCompaction = row.boundary;
+                    continue;
+                }
+                return {
+                    lastUsage: row.usage,
+                    compactedAfterLastTurn: lastCompaction !== null,
+                    lastCompaction,
+                };
             }
-            return {
-                lastUsage: row.usage,
-                compactedAfterLastTurn: lastCompaction !== null,
-                lastCompaction,
-            };
+            if (start === 0 || windowBytes >= MAX_TAIL_BYTES) {
+                return {
+                    lastUsage: null,
+                    compactedAfterLastTurn: lastCompaction !== null,
+                    lastCompaction,
+                };
+            }
+            windowBytes = Math.min(size, windowBytes * 2, MAX_TAIL_BYTES);
         }
-        return {
-            lastUsage: null,
-            compactedAfterLastTurn: lastCompaction !== null,
-            lastCompaction,
-        };
     }
     finally {
         fs.closeSync(fd);
@@ -210,15 +228,16 @@ export function scanTranscript(transcriptPath) {
             if (u.cacheRead > 0 && summary.readUsd !== null) {
                 summary.readUsd += (u.cacheRead * price.read) / 1e6;
             }
-            const writtenTokens = u.cacheWrite > 0 ? u.cacheWrite : u.input;
-            if (writtenTokens > 0 && summary.writeUsd !== null) {
-                summary.writeUsd += (writtenTokens * price.write) / 1e6;
+            if ((u.cacheWrite > 0 || u.input > 0) && summary.writeUsd !== null) {
+                summary.writeUsd += (u.cacheWrite * price.write + u.input * price.input) / 1e6;
             }
         }
         if (!justCompacted && prevCtx > 0) {
             const rewritten = detectRewrittenTokens(prevCtx, u);
             if (rewritten > 0) {
-                const missUsd = price ? (rewritten * price.write) / 1e6 : null;
+                const writePortion = Math.min(rewritten, u.cacheWrite);
+                const inputPortion = Math.max(0, rewritten - u.cacheWrite);
+                const missUsd = price ? (writePortion * price.write + inputPortion * price.input) / 1e6 : null;
                 summary.coldWrites.push({
                     at: u.ts,
                     stepIndex: u.stepIndex,

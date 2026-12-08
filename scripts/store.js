@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_PING_EVERY_MS, DEFAULT_TTL_MS, DEFAULT_WINDOW_MS } from './duration.js';
+import { DEFAULT_PING_EVERY_MS, DEFAULT_TTL_MS, DEFAULT_WINDOW_MS, fmtDuration, fmtTok, parseDuration } from './duration.js';
 import { getConfigPath, getQuotaCachePath, getSessionPath, getSessionsDir, getStateDir } from './paths.js';
 export const DEFAULT_BIG_TOKENS = 50_000;
 export const DEFAULT_PING_FLOOR = 2;
 export const DEFAULT_RESERVE_PCT = 15;
 export const DEFAULT_CEILING_USD = 20;
 export function defaultGlobalConfig() {
+    const envBig = process.env.CACHE_TAX_BIG ? Number(process.env.CACHE_TAX_BIG) : NaN;
+    const bigTokens = Number.isFinite(envBig) && envBig >= 1000 ? Math.round(envBig) : DEFAULT_BIG_TOKENS;
     return {
         guard: {
             mode: 'refuse',
@@ -21,8 +23,9 @@ export function defaultGlobalConfig() {
         always: false,
         alwaysMs: DEFAULT_WINDOW_MS,
         pingFloor: DEFAULT_PING_FLOOR,
-        bigTokens: Number(process.env.CACHE_TAX_BIG) || DEFAULT_BIG_TOKENS,
+        bigTokens,
         ttlMs: DEFAULT_TTL_MS,
+        ttlOverride: false,
         defaultEveryMs: DEFAULT_PING_EVERY_MS,
     };
 }
@@ -42,6 +45,7 @@ export function defaultSessionState(sid, transcriptPath = '', cwd = '') {
         lastPing: null,
         warmReceipts: [],
         idleSpentUsd: 0,
+        idlePingsCount: 0,
         pingSkipped: false,
         pingsCount: 0,
         pingsUsd: 0,
@@ -56,8 +60,19 @@ function ensureDir(dirPath) {
 export function writeJsonAtomic(filePath, data) {
     ensureDir(path.dirname(filePath));
     const tmp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, filePath);
+    try {
+        fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+        fs.renameSync(tmp, filePath);
+    }
+    catch (err) {
+        try {
+            fs.unlinkSync(tmp);
+        }
+        catch {
+            // ignore cleanup failure
+        }
+        throw err;
+    }
 }
 export function readJsonSafe(filePath) {
     try {
@@ -89,6 +104,10 @@ export function loadGlobalConfig() {
         stored.guard.limits.ceilingUsd > 0
         ? stored.guard.limits.ceilingUsd
         : def.guard.limits.ceilingUsd;
+    const ttlMs = typeof stored.ttlMs === 'number' && Number.isFinite(stored.ttlMs) && stored.ttlMs >= 60_000
+        ? stored.ttlMs
+        : def.ttlMs;
+    const ttlOverride = typeof stored.ttlOverride === 'boolean' ? stored.ttlOverride : ttlMs !== def.ttlMs;
     return {
         guard: {
             mode,
@@ -107,9 +126,8 @@ export function loadGlobalConfig() {
         bigTokens: typeof stored.bigTokens === 'number' && Number.isFinite(stored.bigTokens) && stored.bigTokens > 0
             ? stored.bigTokens
             : def.bigTokens,
-        ttlMs: typeof stored.ttlMs === 'number' && Number.isFinite(stored.ttlMs) && stored.ttlMs >= 60_000
-            ? stored.ttlMs
-            : def.ttlMs,
+        ttlMs,
+        ttlOverride,
         defaultEveryMs: typeof stored.defaultEveryMs === 'number' && Number.isFinite(stored.defaultEveryMs) && stored.defaultEveryMs >= 60_000
             ? stored.defaultEveryMs
             : def.defaultEveryMs,
@@ -165,14 +183,100 @@ export function loadQuotaSnapshot() {
 export function saveQuotaSnapshot(snap) {
     writeJsonAtomic(getQuotaCachePath(), snap);
 }
+const MAX_LOG_BYTES = 512 * 1024;
 export function appendLog(line) {
     try {
         const logDir = path.join(getStateDir(), 'logs');
         ensureDir(logDir);
+        const logPath = path.join(logDir, 'cache-tax.log');
+        try {
+            const st = fs.statSync(logPath);
+            if (st.size >= MAX_LOG_BYTES) {
+                fs.renameSync(logPath, `${logPath}.1`);
+            }
+        }
+        catch {
+            // Log file may not exist yet
+        }
         const stamp = new Date().toISOString();
-        fs.appendFileSync(path.join(logDir, 'cache-tax.log'), `[${stamp}] ${line}\n`, 'utf8');
+        fs.appendFileSync(logPath, `[${stamp}] ${line}\n`, 'utf8');
     }
     catch {
         // Logging must never break hooks
     }
+}
+/** Shared config subcommand handler used by both CLI and cold-slash hook. */
+export function runConfigSubcommand(args, cfg) {
+    const key = (args[0] ?? 'show').toLowerCase();
+    const val = args[1];
+    if (key === 'show') {
+        return {
+            exitCode: 0,
+            output: [
+                `guard.mode:      ${cfg.guard.mode}`,
+                `guard.floorUsd:  ${cfg.guard.floorUsd}`,
+                `guard.limits:    reserve=${cfg.guard.limits.reservePercent}%, ceiling=$${cfg.guard.limits.ceilingUsd}`,
+                `autoWarm:        ${cfg.autoWarm ? 'on' : 'off'}`,
+                `autoStatusLine:  ${cfg.autoStatusLine ? 'on' : 'off'}`,
+                `always:          ${cfg.always ? `on (${fmtDuration(cfg.alwaysMs)})` : 'off'}`,
+                `pingFloor:       ${cfg.pingFloor}`,
+                `bigTokens:       ${fmtTok(cfg.bigTokens)} (${cfg.bigTokens})`,
+                `ttl:             ${fmtDuration(cfg.ttlMs)}${cfg.ttlOverride ? ' (override)' : ''}`,
+                `defaultEvery:    ${fmtDuration(cfg.defaultEveryMs)}`,
+            ].join('\n'),
+        };
+    }
+    if (key === 'auto-warm') {
+        if (val !== 'on' && val !== 'off')
+            return { exitCode: 1, output: 'Usage: cache-tax config auto-warm <on|off>' };
+        cfg.autoWarm = val === 'on';
+        saveGlobalConfig(cfg);
+        return { exitCode: 0, output: `cache-tax: auto-warm set to ${val}.` };
+    }
+    if (key === 'auto-statusline') {
+        if (val !== 'on' && val !== 'off')
+            return { exitCode: 1, output: 'Usage: cache-tax config auto-statusline <on|off>' };
+        cfg.autoStatusLine = val === 'on';
+        saveGlobalConfig(cfg);
+        return { exitCode: 0, output: `cache-tax: auto-statusline set to ${val}.` };
+    }
+    if (key === 'ping-floor') {
+        const trimmed = typeof val === 'string' ? val.trim() : '';
+        const n = trimmed ? Number(trimmed) : NaN;
+        if (!trimmed || !Number.isFinite(n) || n < 0) {
+            return { exitCode: 1, output: 'Usage: cache-tax config ping-floor <number >= 0>' };
+        }
+        cfg.pingFloor = n;
+        saveGlobalConfig(cfg);
+        return { exitCode: 0, output: `cache-tax: ping-floor set to ${n}${n === 0 ? ' (limit disabled)' : ''}.` };
+    }
+    if (key === 'big-tokens') {
+        const trimmed = typeof val === 'string' ? val.trim() : '';
+        const n = trimmed ? Number(trimmed) : NaN;
+        if (!trimmed || !Number.isFinite(n) || n < 1000) {
+            return { exitCode: 1, output: 'Usage: cache-tax config big-tokens <number >= 1000>' };
+        }
+        cfg.bigTokens = Math.round(n);
+        saveGlobalConfig(cfg);
+        return { exitCode: 0, output: `cache-tax: big-tokens threshold set to ${cfg.bigTokens}.` };
+    }
+    if (key === 'ttl') {
+        if (val && val.trim().toLowerCase() === 'default') {
+            cfg.ttlMs = DEFAULT_TTL_MS;
+            cfg.ttlOverride = false;
+            saveGlobalConfig(cfg);
+            return { exitCode: 0, output: `cache-tax: default TTL restored to model defaults (${fmtDuration(DEFAULT_TTL_MS)}).` };
+        }
+        const ms = val ? parseDuration(val) : null;
+        if (!ms)
+            return { exitCode: 1, output: 'Usage: cache-tax config ttl <duration, e.g. 60m | default>' };
+        cfg.ttlMs = ms;
+        cfg.ttlOverride = true;
+        saveGlobalConfig(cfg);
+        return { exitCode: 0, output: `cache-tax: default TTL set to ${fmtDuration(ms)}.` };
+    }
+    return {
+        exitCode: 1,
+        output: `Unknown config key "${key}". Use: show | auto-warm | auto-statusline | ping-floor | big-tokens | ttl`,
+    };
 }

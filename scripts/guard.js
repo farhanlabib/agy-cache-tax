@@ -1,9 +1,12 @@
-import { fmtDuration, fmtTokExact, fmtUsd, HOUR_MS, MINUTE_MS } from './duration.js';
+import { DEFAULT_TTL_MS, fmtDuration, fmtTokExact, fmtUsd, HOUR_MS, MINUTE_MS } from './duration.js';
 import { coldRewriteUsd, resolvePrice, warmReadUsd } from './prices.js';
 import { evaluateLimitsVerdict, formatQuotaSummary, windowsForModel } from './quota.js';
 import { DEFAULT_CEILING_USD, DEFAULT_RESERVE_PCT } from './store.js';
 export const ACK_SLACK_MS = MINUTE_MS;
 export function effectiveTtlMs(model, cfg) {
+    if (cfg.ttlOverride || (Number.isFinite(cfg.ttlMs) && cfg.ttlMs > 0 && cfg.ttlMs !== DEFAULT_TTL_MS)) {
+        return cfg.ttlMs;
+    }
     const price = resolvePrice(model, 0);
     return price?.ttlMs ?? cfg.ttlMs ?? HOUR_MS;
 }
@@ -61,7 +64,7 @@ export function evaluateColdSend(params) {
     const coldAgoMs = lastUsage ? Math.max(0, now - lastUsage.ts - ttl) : 0;
     const coldUsd = coldRewriteUsd(model, ctx);
     const costLine = buildCostSentence(model, ctx);
-    const groupQuota = windowsForModel(quotaWindows, model);
+    const groupQuota = model ? windowsForModel(quotaWindows, model) : quotaWindows;
     const quotaLine = groupQuota.length ? ` Quota: ${formatQuotaSummary(groupQuota, now)}.` : '';
     const warmHint = buildKeepwarmHint(session, cfg, now);
     const header = isTest
@@ -112,11 +115,11 @@ export function parseLimitsArgs(words) {
     let ceilingUsd = null;
     for (const w of words) {
         const pct = /^(\d{1,3})%$/.exec(w);
-        const usd = /^\$?(\d+(?:\.\d+)?)$/.exec(w);
+        const usd = /^\$(\d+(?:\.\d+)?)$/.exec(w);
         if (pct && reservePercent == null) {
             reservePercent = Number(pct[1]);
         }
-        else if (usd && w.startsWith('$') && ceilingUsd == null) {
+        else if (usd && ceilingUsd == null) {
             ceilingUsd = Number(usd[1]);
         }
         else {
@@ -170,16 +173,18 @@ export function parseGuardCommand(args, current) {
             };
         }
         if (rest.length === 1) {
-            const raw = rest[0].replace(/^\$/, '');
-            const n = Number(raw);
-            if (Number.isFinite(n) && n >= 0) {
-                return {
-                    ok: true,
-                    nextGuard: { ...current, mode: 'refuse', floorUsd: n },
-                    message: n === 0
-                        ? 'cache-tax: guard set to refuse once on any cold send >= 50k tokens.'
-                        : `cache-tax: guard set to refuse once at ${fmtUsd(n)} or more (warn below).`,
-                };
+            const raw = rest[0].trim().replace(/^\$/, '');
+            if (/^\d+(?:\.\d+)?$/.test(raw)) {
+                const n = Number(raw);
+                if (Number.isFinite(n) && n >= 0) {
+                    return {
+                        ok: true,
+                        nextGuard: { ...current, mode: 'refuse', floorUsd: n },
+                        message: n === 0
+                            ? 'cache-tax: guard set to refuse once on any cold send >= 50k tokens.'
+                            : `cache-tax: guard set to refuse once at ${fmtUsd(n)} or more (warn below).`,
+                    };
+                }
             }
         }
         return { ok: false, message: 'Usage: /cache-tax guard refuse [dollar-floor]' };

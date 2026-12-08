@@ -58,6 +58,17 @@ export function parseQuotaFromStatusLine(
   return windows;
 }
 
+export function extractDisabledKeysFromStatusLine(quota: StatusLinePayload['quota']): string[] {
+  if (!quota || typeof quota !== 'object') return [];
+  const keys: string[] = [];
+  for (const [id, entry] of Object.entries(quota)) {
+    if (!entry || typeof entry !== 'object' || !entry.disabled) continue;
+    const cls = classifyBucket(id);
+    if (cls) keys.push(`${cls.group}:${cls.kind}`);
+  }
+  return keys;
+}
+
 type AgyUsageJson = {
   command?: {
     data?: {
@@ -68,11 +79,28 @@ type AgyUsageJson = {
           window?: string;
           remaining_fraction?: number;
           reset_time?: string;
+          disabled?: boolean;
         }>;
       }>;
     };
   };
 };
+
+export function extractDisabledKeysFromAgyUsage(raw: unknown): string[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const data = (raw as AgyUsageJson).command?.data;
+  if (!data || !Array.isArray(data.groups)) return [];
+  const keys: string[] = [];
+  for (const g of data.groups) {
+    if (!g || !Array.isArray(g.buckets)) continue;
+    for (const b of g.buckets) {
+      if (!b || typeof b.id !== 'string' || !b.disabled) continue;
+      const cls = classifyBucket(b.id);
+      if (cls) keys.push(`${cls.group}:${cls.kind}`);
+    }
+  }
+  return keys;
+}
 
 /** Parse `agy usage --json` output into normalized QuotaWindow entries. */
 export function parseQuotaFromAgyUsage(raw: unknown, now = Date.now()): QuotaWindow[] {
@@ -83,7 +111,7 @@ export function parseQuotaFromAgyUsage(raw: unknown, now = Date.now()): QuotaWin
   for (const g of data.groups) {
     if (!g || !Array.isArray(g.buckets)) continue;
     for (const b of g.buckets) {
-      if (!b || typeof b.id !== 'string') continue;
+      if (!b || typeof b.id !== 'string' || b.disabled) continue;
       const cls = classifyBucket(b.id);
       if (!cls) continue;
       const rem = b.remaining_fraction;
@@ -107,28 +135,58 @@ export function parseQuotaFromAgyUsage(raw: unknown, now = Date.now()): QuotaWin
  * Merge newly read quota windows with previously held ones without discarding
  * an active close window if a later read omits or fails to report it.
  */
-export function mergeQuotaWindows(held: QuotaWindow[], fresh: QuotaWindow[]): QuotaWindow[] {
+export function mergeQuotaWindows(
+  held: QuotaWindow[],
+  fresh: QuotaWindow[],
+  disabledKeys: string[] = [],
+): QuotaWindow[] {
   const byKey = new Map<string, QuotaWindow>();
   for (const w of held) {
     byKey.set(`${w.group}:${w.kind}`, w);
   }
+  for (const dk of disabledKeys) {
+    byKey.delete(dk);
+  }
+  const disabledSet = new Set(disabledKeys);
   for (const w of fresh) {
     const key = `${w.group}:${w.kind}`;
+    if (disabledSet.has(key)) continue;
     const prev = byKey.get(key);
     if (!prev || w.readAt >= prev.readAt) {
-      // Keep prev if it showed higher usage within an active window that hasn't reset yet
-      if (prev && prev.resetsAt > w.readAt && prev.resetsAt > w.resetsAt && prev.percentUsed > w.percentUsed) {
-        continue;
-      }
       byKey.set(key, w);
     }
   }
   return [...byKey.values()];
 }
 
-export function updateQuotaCache(fresh: QuotaWindow[], now = Date.now()): QuotaSnapshot {
+function windowsEqual(a: QuotaWindow[], b: QuotaWindow[]): boolean {
+  if (a.length !== b.length) return false;
+  const mapA = new Map(a.map((w) => [`${w.group}:${w.kind}`, w]));
+  for (const w of b) {
+    const o = mapA.get(`${w.group}:${w.kind}`);
+    if (
+      !o ||
+      o.id !== w.id ||
+      o.percentUsed !== w.percentUsed ||
+      o.remainingFraction !== w.remainingFraction ||
+      o.resetsAt !== w.resetsAt
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function updateQuotaCache(
+  fresh: QuotaWindow[],
+  now = Date.now(),
+  disabledKeys: string[] = [],
+): QuotaSnapshot {
   const existing = loadQuotaSnapshot();
-  const merged = mergeQuotaWindows(existing?.windows ?? [], fresh);
+  const merged = mergeQuotaWindows(existing?.windows ?? [], fresh, disabledKeys);
+  if (existing && windowsEqual(existing.windows, merged) && now - existing.updatedAt < 60_000) {
+    return existing;
+  }
   const snap: QuotaSnapshot = { updatedAt: now, windows: merged };
   saveQuotaSnapshot(snap);
   return snap;
@@ -150,13 +208,14 @@ export function getQuotaWindows(options?: { allowCliFetch?: boolean; now?: numbe
       const agyBin = process.env.CACHE_TAX_AGY_BIN || 'agy';
       const out = execFileSync(agyBin, ['usage', '--json'], {
         encoding: 'utf8',
-        timeout: options?.timeoutMs ?? 2500,
+        timeout: options?.timeoutMs ?? 5000,
         stdio: ['ignore', 'pipe', 'ignore'],
       });
       const parsed = JSON.parse(out);
       const fresh = parseQuotaFromAgyUsage(parsed, now);
-      if (fresh.length > 0) {
-        return updateQuotaCache(fresh, now).windows;
+      const disabledKeys = extractDisabledKeysFromAgyUsage(parsed);
+      if (fresh.length > 0 || disabledKeys.length > 0) {
+        return updateQuotaCache(fresh, now, disabledKeys).windows;
       }
     } catch {
       // Fall back to cached snapshot

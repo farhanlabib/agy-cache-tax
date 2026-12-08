@@ -5,7 +5,9 @@ function isFiniteNonNeg(v) {
     return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 function inferQuotaGroup(familyKey) {
-    return familyKey.startsWith('gemini') || familyKey.includes('orchestrator') ? 'gemini' : '3p';
+    if (!familyKey || familyKey.startsWith('gemini') || familyKey.includes('orchestrator'))
+        return 'gemini';
+    return '3p';
 }
 function normalizeEntry(key, raw, defaultTtlMs) {
     if (Array.isArray(raw)) {
@@ -66,9 +68,16 @@ export function normalizeModelFamily(model) {
     let m = model.trim().toLowerCase();
     if (!m)
         return '';
-    // Remove bracketed context/effort tags like [1m] or (High)
-    m = m.replace(/\[1m\]$/i, '').trim();
-    m = m.replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '').trim();
+    // Remove bracketed context/effort tags like [1m] or (High) in any order
+    while (true) {
+        const next = m
+            .replace(/\s*\[1m\]\s*$/i, '')
+            .replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '')
+            .trim();
+        if (next === m)
+            break;
+        m = next;
+    }
     // Handle "Orchestrator (Neon)" / "Orchestrator (Carbon)" display names
     if (/^orchestrator(?:\s*\([^)]+\))?$/.test(m)) {
         return 'gemini-pro-orchestrator';
@@ -82,15 +91,33 @@ export function normalizeModelFamily(model) {
     m = m.replace(/[\s.]+/g, '-');
     // Strip claude- prefix
     m = m.replace(/^claude-/, '');
-    // Strip snapshot dates (-20260101 or @20260101)
-    m = m.replace(/[-@]20\d{6}$/, '');
-    // Strip AGY effort suffixes (-low, -medium, -high, -xhigh, -max)
-    m = m.replace(/-(?:low|medium|high|xhigh|max)$/, '');
+    // Strip snapshot dates (-20260101 / @20260101) and AGY effort suffixes in any order
+    while (true) {
+        const next = m
+            .replace(/[-@]20\d{6}$/, '')
+            .replace(/-(?:low|medium|high|xhigh|max)$/, '');
+        if (next === m)
+            break;
+        m = next;
+    }
     // Strip orchestrator variant suffixes (gemini-pro-orchestrator-neon -> gemini-pro-orchestrator)
     m = m.replace(/^gemini-pro-orchestrator-(?:neon|carbon|argon)$/, 'gemini-pro-orchestrator');
     return m;
 }
+let cachedPriceTableKey = '';
+let cachedPriceTable = null;
 export function loadPriceTable(pricesFilePath = getPricesPath(), overrideEnv = process.env.CACHE_TAX_PRICES) {
+    let mtimeMs = -1;
+    try {
+        mtimeMs = fs.statSync(pricesFilePath).mtimeMs;
+    }
+    catch {
+        mtimeMs = -1;
+    }
+    const cacheKey = `${pricesFilePath}\0${overrideEnv ?? ''}\0${mtimeMs}`;
+    if (cachedPriceTable && cachedPriceTableKey === cacheKey) {
+        return cachedPriceTable;
+    }
     let defaultTtlMs = DEFAULT_TTL_MS;
     let effective = null;
     const families = Object.create(null);
@@ -102,7 +129,7 @@ export function loadPriceTable(pricesFilePath = getPricesPath(), overrideEnv = p
             defaultTtlMs = raw.defaultTtlSec * 1000;
         }
         for (const [k, v] of Object.entries(raw.families ?? {})) {
-            const key = k.toLowerCase();
+            const key = normalizeModelFamily(k) || k.toLowerCase();
             const norm = normalizeEntry(key, v, defaultTtlMs);
             if (norm)
                 families[key] = norm;
@@ -125,7 +152,10 @@ export function loadPriceTable(pricesFilePath = getPricesPath(), overrideEnv = p
             // Ignore malformed CACHE_TAX_PRICES override
         }
     }
-    return { effective, defaultTtlMs, families };
+    const table = { effective, defaultTtlMs, families };
+    cachedPriceTableKey = cacheKey;
+    cachedPriceTable = table;
+    return table;
 }
 export function resolvePrice(model, contextTokens, table) {
     const t = table ?? loadPriceTable();

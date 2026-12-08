@@ -15,7 +15,10 @@ type AgyCliSettings = Record<string, unknown> & {
 };
 
 function isCacheTaxCommand(cmd: unknown): boolean {
-  return typeof cmd === 'string' && /cache-tax[\\/]+scripts[\\/]+statusline\.js/i.test(cmd);
+  if (typeof cmd !== 'string') return false;
+  if (/cache-tax[\\/]+scripts[\\/]+statusline\.js/i.test(cmd)) return true;
+  const expectedScript = path.join(getPluginRoot(), 'scripts', 'statusline.js');
+  return cmd.includes(expectedScript);
 }
 
 export function buildStatusLineEntry(): StatusLineSettings {
@@ -87,11 +90,16 @@ export function installStatusLineExplicit(uninstall: boolean): string {
     if (fs.existsSync(settingsPath)) {
       settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as AgyCliSettings;
     }
-  } catch {
-    settings = {};
+  } catch (err) {
+    return `cache-tax: refused to modify malformed settings file ${settingsPath} (${String(err)}).`;
   }
 
   if (uninstall) {
+    if (settings.statusLine && typeof settings.statusLine === 'object' && settings.statusLine.command && !isCacheTaxCommand(settings.statusLine.command)) {
+      cfg.autoStatusLine = false;
+      saveGlobalConfig(cfg);
+      return `cache-tax: preserved custom third-party statusLine in ${settingsPath} (auto-statusline disabled).`;
+    }
     delete settings.statusLine;
     writeJsonAtomic(settingsPath, settings);
     cfg.autoStatusLine = false;

@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { renderKeepwarmStatus, renderStatusCard } from './card.js';
-import { fmtDuration, fmtTok, parseDuration } from './duration.js';
+import { fmtDuration } from './duration.js';
 import { parseGuardCommand } from './guard.js';
 import { handleHookEvent } from './hook.js';
 import { armKeepwarmSession, disarmKeepwarmSession, parseKeepwarmCommand } from './keepwarm.js';
@@ -16,13 +16,14 @@ import { installStatusLineExplicit } from './statusline-setup.js';
 import {
   loadGlobalConfig,
   loadSessionState,
+  runConfigSubcommand,
   saveGlobalConfig,
   saveSessionState,
 } from './store.js';
 import { scanTranscript } from './transcript.js';
 import type { HookInput, StatusLinePayload } from './types.js';
 
-function resolveSessionContext(flags: { sid?: string; transcript?: string }): {
+export function resolveSessionContext(flags: { sid?: string; transcript?: string }): {
   sid: string;
   transcriptPath: string;
 } {
@@ -32,10 +33,10 @@ function resolveSessionContext(flags: { sid?: string; transcript?: string }): {
   if (sid && !transcriptPath) {
     transcriptPath = findTranscriptByConversationId(sid) ?? '';
   }
-  if (!transcriptPath) {
+  if (!sid && !transcriptPath) {
     const latest = findLatestTranscript();
     if (latest) {
-      if (!sid) sid = latest.sid;
+      sid = latest.sid;
       transcriptPath = latest.transcriptPath;
     }
   }
@@ -110,22 +111,30 @@ export function runCli(argv: string[], now = Date.now()): { exitCode: number; ou
   }
 
   if (sub === 'statusline') {
-    const raw = fs.readFileSync(0, 'utf8').trim();
-    if (!raw) return { exitCode: 0, output: '' };
-    const payload = JSON.parse(raw) as StatusLinePayload;
-    return { exitCode: 0, output: renderStatusLine(payload, now) };
+    try {
+      const raw = fs.readFileSync(0, 'utf8').trim();
+      const payload: StatusLinePayload = raw ? (JSON.parse(raw) as StatusLinePayload) : {};
+      return { exitCode: 0, output: renderStatusLine(payload, now) };
+    } catch {
+      return { exitCode: 0, output: renderStatusLine({}, now) };
+    }
   }
 
   if (sub === 'hook') {
-    const raw = fs.readFileSync(0, 'utf8').trim();
-    if (!raw) return { exitCode: 0, output: '{}' };
-    const input = JSON.parse(raw) as HookInput;
-    return { exitCode: 0, output: JSON.stringify(handleHookEvent(input, now)) };
+    try {
+      const raw = fs.readFileSync(0, 'utf8').trim();
+      if (!raw) return { exitCode: 0, output: '{}' };
+      const input = JSON.parse(raw) as HookInput;
+      return { exitCode: 0, output: JSON.stringify(handleHookEvent(input, now)) };
+    } catch {
+      return { exitCode: 0, output: '{}' };
+    }
   }
 
   const { sid, transcriptPath } = resolveSessionContext({ sid: flagSid, transcript: flagTranscript });
   const cfg = loadGlobalConfig();
-  const session = loadSessionState(sid, transcriptPath, process.cwd());
+  const session = loadSessionState(sid, transcriptPath, '');
+  if (!session.cwd) session.cwd = process.cwd();
 
   if (sub === 'status') {
     const summary = scanTranscript(transcriptPath);
@@ -193,66 +202,7 @@ export function runCli(argv: string[], now = Date.now()): { exitCode: number; ou
   }
 
   if (sub === 'config') {
-    const key = (rest[0] ?? 'show').toLowerCase();
-    const val = rest[1];
-
-    if (key === 'show') {
-      return {
-        exitCode: 0,
-        output: [
-          `guard.mode:      ${cfg.guard.mode}`,
-          `guard.floorUsd:  ${cfg.guard.floorUsd}`,
-          `guard.limits:    reserve=${cfg.guard.limits.reservePercent}%, ceiling=$${cfg.guard.limits.ceilingUsd}`,
-          `autoWarm:        ${cfg.autoWarm ? 'on' : 'off'}`,
-          `autoStatusLine:  ${cfg.autoStatusLine ? 'on' : 'off'}`,
-          `always:          ${cfg.always ? `on (${fmtDuration(cfg.alwaysMs)})` : 'off'}`,
-          `pingFloor:       ${cfg.pingFloor}`,
-          `bigTokens:       ${fmtTok(cfg.bigTokens)} (${cfg.bigTokens})`,
-          `ttl:             ${fmtDuration(cfg.ttlMs)}`,
-          `defaultEvery:    ${fmtDuration(cfg.defaultEveryMs)}`,
-        ].join('\n'),
-      };
-    }
-
-    if (key === 'auto-warm') {
-      if (val !== 'on' && val !== 'off') return { exitCode: 1, output: 'Usage: cache-tax config auto-warm <on|off>' };
-      cfg.autoWarm = val === 'on';
-      saveGlobalConfig(cfg);
-      return { exitCode: 0, output: `cache-tax: auto-warm set to ${val}.` };
-    }
-
-    if (key === 'auto-statusline') {
-      if (val !== 'on' && val !== 'off') return { exitCode: 1, output: 'Usage: cache-tax config auto-statusline <on|off>' };
-      cfg.autoStatusLine = val === 'on';
-      saveGlobalConfig(cfg);
-      return { exitCode: 0, output: `cache-tax: auto-statusline set to ${val}.` };
-    }
-
-    if (key === 'ping-floor') {
-      const n = Number(val);
-      if (!Number.isFinite(n) || n < 0) return { exitCode: 1, output: 'Usage: cache-tax config ping-floor <number >= 0>' };
-      cfg.pingFloor = n;
-      saveGlobalConfig(cfg);
-      return { exitCode: 0, output: `cache-tax: ping-floor set to ${n}${n === 0 ? ' (limit disabled)' : ''}.` };
-    }
-
-    if (key === 'big-tokens') {
-      const n = Number(val);
-      if (!Number.isFinite(n) || n < 1000) return { exitCode: 1, output: 'Usage: cache-tax config big-tokens <number >= 1000>' };
-      cfg.bigTokens = Math.round(n);
-      saveGlobalConfig(cfg);
-      return { exitCode: 0, output: `cache-tax: big-tokens threshold set to ${cfg.bigTokens}.` };
-    }
-
-    if (key === 'ttl') {
-      const ms = val ? parseDuration(val) : null;
-      if (!ms) return { exitCode: 1, output: 'Usage: cache-tax config ttl <duration, e.g. 60m>' };
-      cfg.ttlMs = ms;
-      saveGlobalConfig(cfg);
-      return { exitCode: 0, output: `cache-tax: default TTL set to ${fmtDuration(ms)}.` };
-    }
-
-    return { exitCode: 1, output: `Unknown config key "${key}". Use: show | auto-warm | ping-floor | big-tokens | ttl` };
+    return runConfigSubcommand(rest, cfg);
   }
 
   return { exitCode: 1, output: `Unknown command "${sub}". Run "cache-tax help" for usage.` };
@@ -264,7 +214,12 @@ function main(): void {
   process.exitCode = exitCode;
 }
 
-const isEntry = process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1]);
+let isEntry = false;
+try {
+  isEntry = Boolean(process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]));
+} catch {
+  isEntry = false;
+}
 if (isEntry) {
   main();
 }

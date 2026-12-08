@@ -40,6 +40,11 @@ test('normalizeModelFamily normalizes AGY Gemini and Claude IDs/display names wi
   assert.equal(normalizeModelFamily('claude-opus-5-5-high'), 'opus-5-5');
   assert.equal(normalizeModelFamily('Claude Sonnet 5.5 (Medium)'), 'sonnet-5-5');
   assert.equal(normalizeModelFamily('us.anthropic.claude-sonnet-4-6-20260101-v1:0'), 'sonnet-4-6');
+  assert.equal(normalizeModelFamily('Claude Sonnet 4.6 [1m] (High)'), 'sonnet-4-6');
+  assert.equal(normalizeModelFamily('claude-opus-4-6-20260101-high'), 'opus-4-6');
+  assert.equal(normalizeModelFamily('claude-opus-4-6-high-20260101'), 'opus-4-6');
+  assert.equal(quotaGroupForModel(null), 'gemini');
+  assert.equal(quotaGroupForModel(''), 'gemini');
 });
 
 test('resolvePrice applies context tiers and refuses to borrow older rows for unlisted versions', () => {

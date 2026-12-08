@@ -15,7 +15,7 @@ and stop automatically if the cache goes cold or reaches the idle spend budget.
 
 ## Instructions
 
-1. Forward the user's arguments directly to `node scripts/run.mjs keepwarm <args>`:
+1. Forward the user's arguments directly to `node scripts/run.mjs keepwarm <args>` (where `scripts/run.mjs` is relative to this skill directory containing this `SKILL.md`, not the user's workspace CWD):
    - `/keepwarm` -> `node scripts/run.mjs keepwarm` (arms 6h window, 50m ping period)
    - `/keepwarm 90m` -> `node scripts/run.mjs keepwarm 90m`
    - `/keepwarm 6h every 10m` -> `node scripts/run.mjs keepwarm 6h every 10m`

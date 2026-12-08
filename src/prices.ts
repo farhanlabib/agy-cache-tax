@@ -45,7 +45,8 @@ function isFiniteNonNeg(v: unknown): v is number {
 }
 
 function inferQuotaGroup(familyKey: string): QuotaGroup {
-  return familyKey.startsWith('gemini') || familyKey.includes('orchestrator') ? 'gemini' : '3p';
+  if (!familyKey || familyKey.startsWith('gemini') || familyKey.includes('orchestrator')) return 'gemini';
+  return '3p';
 }
 
 function normalizeEntry(key: string, raw: RawFamilyEntry, defaultTtlMs: number): NormalizedFamily | null {
@@ -109,9 +110,15 @@ export function normalizeModelFamily(model: string | null | undefined): string {
   let m = model.trim().toLowerCase();
   if (!m) return '';
 
-  // Remove bracketed context/effort tags like [1m] or (High)
-  m = m.replace(/\[1m\]$/i, '').trim();
-  m = m.replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '').trim();
+  // Remove bracketed context/effort tags like [1m] or (High) in any order
+  while (true) {
+    const next = m
+      .replace(/\s*\[1m\]\s*$/i, '')
+      .replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '')
+      .trim();
+    if (next === m) break;
+    m = next;
+  }
 
   // Handle "Orchestrator (Neon)" / "Orchestrator (Carbon)" display names
   if (/^orchestrator(?:\s*\([^)]+\))?$/.test(m)) {
@@ -130,11 +137,14 @@ export function normalizeModelFamily(model: string | null | undefined): string {
   // Strip claude- prefix
   m = m.replace(/^claude-/, '');
 
-  // Strip snapshot dates (-20260101 or @20260101)
-  m = m.replace(/[-@]20\d{6}$/, '');
-
-  // Strip AGY effort suffixes (-low, -medium, -high, -xhigh, -max)
-  m = m.replace(/-(?:low|medium|high|xhigh|max)$/, '');
+  // Strip snapshot dates (-20260101 / @20260101) and AGY effort suffixes in any order
+  while (true) {
+    const next = m
+      .replace(/[-@]20\d{6}$/, '')
+      .replace(/-(?:low|medium|high|xhigh|max)$/, '');
+    if (next === m) break;
+    m = next;
+  }
 
   // Strip orchestrator variant suffixes (gemini-pro-orchestrator-neon -> gemini-pro-orchestrator)
   m = m.replace(/^gemini-pro-orchestrator-(?:neon|carbon|argon)$/, 'gemini-pro-orchestrator');
@@ -142,7 +152,21 @@ export function normalizeModelFamily(model: string | null | undefined): string {
   return m;
 }
 
+let cachedPriceTableKey = '';
+let cachedPriceTable: PriceTable | null = null;
+
 export function loadPriceTable(pricesFilePath = getPricesPath(), overrideEnv = process.env.CACHE_TAX_PRICES): PriceTable {
+  let mtimeMs = -1;
+  try {
+    mtimeMs = fs.statSync(pricesFilePath).mtimeMs;
+  } catch {
+    mtimeMs = -1;
+  }
+  const cacheKey = `${pricesFilePath}\0${overrideEnv ?? ''}\0${mtimeMs}`;
+  if (cachedPriceTable && cachedPriceTableKey === cacheKey) {
+    return cachedPriceTable;
+  }
+
   let defaultTtlMs = DEFAULT_TTL_MS;
   let effective: string | null = null;
   const families: Record<string, NormalizedFamily> = Object.create(null);
@@ -154,7 +178,7 @@ export function loadPriceTable(pricesFilePath = getPricesPath(), overrideEnv = p
       defaultTtlMs = raw.defaultTtlSec * 1000;
     }
     for (const [k, v] of Object.entries(raw.families ?? {})) {
-      const key = k.toLowerCase();
+      const key = normalizeModelFamily(k) || k.toLowerCase();
       const norm = normalizeEntry(key, v, defaultTtlMs);
       if (norm) families[key] = norm;
     }
@@ -175,7 +199,10 @@ export function loadPriceTable(pricesFilePath = getPricesPath(), overrideEnv = p
     }
   }
 
-  return { effective, defaultTtlMs, families };
+  const table: PriceTable = { effective, defaultTtlMs, families };
+  cachedPriceTableKey = cacheKey;
+  cachedPriceTable = table;
+  return table;
 }
 
 export function resolvePrice(

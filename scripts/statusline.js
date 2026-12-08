@@ -5,7 +5,7 @@ import { fmtDuration, fmtTok, fmtUsd } from './duration.js';
 import { effectiveTtlMs } from './guard.js';
 import { resolveExistingTranscript } from './paths.js';
 import { coldRewriteUsd } from './prices.js';
-import { parseQuotaFromStatusLine, updateQuotaCache, windowsForModel } from './quota.js';
+import { extractDisabledKeysFromStatusLine, parseQuotaFromStatusLine, updateQuotaCache, windowsForModel, } from './quota.js';
 import { loadGlobalConfig, loadQuotaSnapshot, loadSessionState, saveSessionState } from './store.js';
 import { readLastUsage } from './transcript.js';
 const ANSI = {
@@ -49,10 +49,12 @@ function selectQuotaList(windows, model) {
             return g;
     }
     const active = windows.filter((w) => w.resetsAt > 0 || w.percentUsed > 0);
-    if (active.length)
-        return active;
-    const gemini = windows.filter((w) => w.group === 'gemini');
-    return gemini.length ? gemini : windows;
+    const pool = active.length ? active : windows;
+    const gemini = pool.filter((w) => w.group === 'gemini');
+    if (gemini.length)
+        return gemini;
+    const thirdParty = pool.filter((w) => w.group === '3p');
+    return thirdParty.length ? thirdParty : pool;
 }
 function formatQuotaBars(windows, model, now, useColor, barWidth, showFiveHReset, showWeeklyReset) {
     const list = selectQuotaList(windows, model);
@@ -62,18 +64,28 @@ function formatQuotaBars(windows, model, now, useColor, barWidth, showFiveHReset
     const weekly = list.find((w) => w.kind === 'weekly');
     const segments = [];
     if (fiveH) {
-        const left = Math.max(0, 100 - fiveH.percentUsed);
-        const col = quotaColor(left);
-        const bar = renderBar(left / 100, barWidth, col, useColor);
-        const reset = showFiveHReset && fiveH.resetsAt > now ? c(` (${fmtDuration(fiveH.resetsAt - now)})`, ANSI.dim, useColor) : '';
-        segments.push(`${c('5h', ANSI.dim, useColor)} ${bar} ${c(`${left}%`, col, useColor)}${reset}`);
+        if (fiveH.resetsAt > 0 && fiveH.resetsAt <= now) {
+            segments.push(`${c('5h', ANSI.dim, useColor)} ${c('reset', ANSI.dim, useColor)}`);
+        }
+        else {
+            const left = Math.max(0, 100 - fiveH.percentUsed);
+            const col = quotaColor(left);
+            const bar = renderBar(left / 100, barWidth, col, useColor);
+            const reset = showFiveHReset && fiveH.resetsAt > now ? c(` (${fmtDuration(fiveH.resetsAt - now)})`, ANSI.dim, useColor) : '';
+            segments.push(`${c('5h', ANSI.dim, useColor)} ${bar} ${c(`${left}%`, col, useColor)}${reset}`);
+        }
     }
     if (weekly) {
-        const left = Math.max(0, 100 - weekly.percentUsed);
-        const col = quotaColor(left);
-        const bar = renderBar(left / 100, barWidth, col, useColor);
-        const reset = showWeeklyReset && weekly.resetsAt > now ? c(` (${fmtDuration(weekly.resetsAt - now)})`, ANSI.dim, useColor) : '';
-        segments.push(`${c('wk', ANSI.dim, useColor)} ${bar} ${c(`${left}%`, col, useColor)}${reset}`);
+        if (weekly.resetsAt > 0 && weekly.resetsAt <= now) {
+            segments.push(`${c('wk', ANSI.dim, useColor)} ${c('reset', ANSI.dim, useColor)}`);
+        }
+        else {
+            const left = Math.max(0, 100 - weekly.percentUsed);
+            const col = quotaColor(left);
+            const bar = renderBar(left / 100, barWidth, col, useColor);
+            const reset = showWeeklyReset && weekly.resetsAt > now ? c(` (${fmtDuration(weekly.resetsAt - now)})`, ANSI.dim, useColor) : '';
+            segments.push(`${c('wk', ANSI.dim, useColor)} ${bar} ${c(`${left}%`, col, useColor)}${reset}`);
+        }
     }
     return segments;
 }
@@ -89,7 +101,11 @@ function formatKeepwarmBadge(session, cfg, lastUsageTs, remainingMs, now, useCol
         if (!lastUsageTs || remainingMs <= 0)
             return c(`${icon}kw ${left}`, ANSI.brightCyan, useColor);
         const lastActivity = Math.max(lastUsageTs, session.lastPing?.at ?? 0);
-        const pingIn = fmtDuration(Math.max(0, lastActivity + session.everyMs - now));
+        const nextPingAt = lastActivity + session.everyMs;
+        if (nextPingAt >= session.deadline) {
+            return c(`${icon}kw ${left}`, ANSI.brightGreen, useColor);
+        }
+        const pingIn = fmtDuration(Math.max(0, nextPingAt - now));
         return c(compact ? `${icon}kw ${left}` : `${icon}kw ${left} · ping ${pingIn}`, ANSI.brightGreen, useColor);
     }
     if (cfg.always) {
@@ -109,9 +125,10 @@ export function renderStatusLine(payload, now = Date.now()) {
     let quotaWindows = [];
     if (payload.quota && Object.keys(payload.quota).length > 0) {
         const parsedQuota = parseQuotaFromStatusLine(payload.quota, now);
-        if (parsedQuota.length > 0) {
+        const disabledKeys = extractDisabledKeysFromStatusLine(payload.quota);
+        if (parsedQuota.length > 0 || disabledKeys.length > 0) {
             try {
-                quotaWindows = updateQuotaCache(parsedQuota, now).windows;
+                quotaWindows = updateQuotaCache(parsedQuota, now, disabledKeys).windows;
             }
             catch {
                 quotaWindows = parsedQuota;
@@ -136,11 +153,14 @@ export function renderStatusLine(payload, now = Date.now()) {
     // fall back cleanly to AGY's live `context_window.current_usage` counter!
     let lastUsage = tail.lastUsage;
     if (!lastUsage && !compactedAfterLastTurn && liveCtx > 0) {
+        const changed = !session.lastLiveUsageAt ||
+            (totalTokCounter > 0 ? totalTokCounter !== session.lastLiveTotalTok : liveCtx !== session.lastLiveCtx);
         let liveTs = session.lastLiveUsageAt || now;
-        if (totalTokCounter > 0 && totalTokCounter !== session.lastLiveTotalTok) {
+        if (changed) {
             liveTs = now;
             session.lastLiveUsageAt = now;
             session.lastLiveTotalTok = totalTokCounter;
+            session.lastLiveCtx = liveCtx;
             if (sid) {
                 try {
                     saveSessionState(session);
@@ -228,7 +248,13 @@ function main() {
         process.stdout.write((useColor ? '⚡ cache ready' : '[cache-tax] ready') + '\n');
     }
 }
-const isEntry = process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1]);
+let isEntry = false;
+try {
+    isEntry = Boolean(process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]));
+}
+catch {
+    isEntry = false;
+}
 if (isEntry) {
     main();
 }
